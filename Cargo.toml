@@ -1,0 +1,59 @@
+[package]
+name = "hypercopy"
+version = "0.1.0"
+edition = "2024"
+description = "The ultimate high-performance Windows file copy engine"
+authors = ["Shahariar Akram <https://www.facebook.com/shahariar.akram.7>"]
+autobins = false
+
+# The CLI is hypercopy-cli.exe: Windows file names ignore case, so "hypercopy.exe"
+# would overwrite the desktop app's HyperCopy.exe in the shared target folder.
+[[bin]]
+name = "hypercopy-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "test_clip"
+path = "src/bin/test_clip.rs"
+
+[dependencies]
+# Official Microsoft Windows API bindings
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Memory",
+    "Win32_System_Console",
+    "Win32_Security",
+] }
+
+# CLI argument parser
+clap = { version = "4", features = ["derive"] }
+
+# TUI framework
+ratatui = "0.29"
+crossterm = "0.28"
+
+# Blazing fast non-cryptographic hash
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# Error handling
+anyhow = "1"
+
+# Structured logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]
+members = [
+    "hypercopy-ui/src-tauri",
+]

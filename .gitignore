@@ -1,0 +1,16 @@
+/target
+
+# Local benchmark dataset and test folders (personal files, gigabytes)
+/2026/
+/test_src/
+/test_dst/
+/test_dst_2/
+
+# Build outputs kept locally; releases are published on GitHub instead
+/FinalBuild/
+/installers/*.exe
+/installers/*.msi
+/HyperCopy.exe
+/WebView2Loader.dll
+/err.txt
+/out.txt

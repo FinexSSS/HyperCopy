@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="HyperCopy - The ultimate high-performance Windows file copy engine. Developed by Shahariar Akram." />
+    <meta name="author" content="Shahariar Akram" />
+    <title>0% complete</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <main class="copy-dialog">
+      <!-- Top info -->
+      <div class="header-section">
+        <div class="operation-info" id="operation-info">Copying files...</div>
+        <div class="controls-group">
+          <button id="btn-pause" class="icon-btn" title="Pause" aria-label="Pause copy">
+            <svg width="12" height="12" viewBox="0 0 24 24"><path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+          </button>
+          <button id="btn-cancel" class="icon-btn" title="Cancel">
+            <svg width="12" height="12" viewBox="0 0 24 24"><path fill="currentColor" d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Percentage Title -->
+      <div class="percent-complete" id="percent-complete">0% complete</div>
+
+      <!-- Progress Bar -->
+      <div class="progress-bar-container" role="progressbar" aria-label="Copy progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="progress-bar-fill" id="progress-bar-fill" style="width: 0%;"></div>
+      </div>
+
+      <!-- Speed Graph Chart -->
+      <div class="chart-container">
+        <svg class="chart-grid" width="100%" height="100px">
+          <!-- Horizontal Grid Lines -->
+          <line x1="0" y1="20" x2="100%" y2="20" stroke="#2a2a2a" stroke-width="1" />
+          <line x1="0" y1="40" x2="100%" y2="40" stroke="#2a2a2a" stroke-width="1" />
+          <line x1="0" y1="60" x2="100%" y2="60" stroke="#2a2a2a" stroke-width="1" />
+          <line x1="0" y1="80" x2="100%" y2="80" stroke="#2a2a2a" stroke-width="1" />
+          
+          <!-- Speed Line Path -->
+          <path id="speed-path" d="" fill="rgba(0, 150, 255, 0.1)" stroke="#0096ff" stroke-width="1.5" />
+        </svg>
+        <div class="speed-label" id="speed-display">Speed: 0 B/s</div>
+      </div>
+
+      <!-- Stats Area (Collapsible) -->
+      <div class="details-section" id="details-section">
+        <div class="stat-row">
+          <span class="stat-label">Name:</span>
+          <span class="stat-value" id="current-file-display">Calculating...</span>
+        </div>
+        <div class="stat-row">
+          <span class="stat-label">Time remaining:</span>
+          <span class="stat-value" id="time-remaining-display">Calculating...</span>
+        </div>
+        <div class="stat-row">
+          <span class="stat-label">Items remaining:</span>
+          <span class="stat-value" id="items-remaining-display">Calculating...</span>
+        </div>
+      </div>
+
+      <!-- Toggle Button at bottom -->
+      <div class="footer-section">
+        <button id="btn-toggle-details" class="details-toggle-btn">
+          <span id="toggle-arrow">▲</span> <span id="toggle-text">Fewer details</span>
+        </button>
+        
+        <span class="developer-signature">
+          by <a href="https://www.facebook.com/shahariar.akram.7" target="_blank" rel="noopener noreferrer">Shahariar Akram</a>
+        </span>
+      </div>
+    </main>
+  </body>
+</html>

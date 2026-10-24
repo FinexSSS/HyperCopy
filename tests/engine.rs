@@ -1,0 +1,215 @@
+//! End-to-end tests for the copy engine: real files in a temporary folder.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hypercopy::engine;
+use hypercopy::types::{CopyJob, CopyOptions, CopyStatus, JobStats, OverwriteMode};
+
+/// A unique scratch folder, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("hypercopy-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_file(path: &Path, len: usize, seed: u8) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
+    fs::write(path, data).unwrap();
+}
+
+/// Small, medium and large (unbuffered path) files in nested folders.
+fn make_tree(root: &Path) {
+    for i in 0..40 {
+        write_file(&root.join(format!("small/{i}.txt")), i * 997, i as u8);
+    }
+    write_file(&root.join("medium/a.bin"), 3 * 1024 * 1024 + 17, 7);
+    write_file(&root.join("medium/nested/b.bin"), 200_000, 9);
+    // Above the 100 MB threshold and not a multiple of the 4 KB sector size.
+    write_file(&root.join("large/big.iso"), 100 * 1024 * 1024 + 1234, 3);
+}
+
+fn job(source: &Path, destination: &Path, options: CopyOptions) -> CopyJob {
+    CopyJob {
+        source: source.to_path_buf(),
+        destination: destination.to_path_buf(),
+        options: CopyOptions { no_tui: true, ..options },
+    }
+}
+
+fn run(job: &CopyJob) -> anyhow::Result<Vec<hypercopy::types::CopyResult>> {
+    engine::execute_job(job, Arc::new(JobStats::default()), Arc::new(AtomicBool::new(false)))
+}
+
+fn assert_same_tree(a: &Path, b: &Path) {
+    let mut checked = 0;
+    let mut stack = vec![a.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for item in fs::read_dir(&dir).unwrap() {
+            let path = item.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let other = b.join(path.strip_prefix(a).unwrap());
+            assert_eq!(fs::read(&path).unwrap(), fs::read(&other).unwrap(), "{}", other.display());
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn copies_every_strategy_and_verifies() {
+    let scratch = Scratch::new("verify");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    make_tree(&src);
+
+    let stats = Arc::new(JobStats::default());
+    let options = CopyOptions { verify: true, ..Default::default() };
+    let results = engine::execute_job(&job(&src, &dst, options), stats.clone(), Arc::new(AtomicBool::new(false))).unwrap();
+
+    assert_eq!(results.len(), 43);
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Verified)), "{results:#?}");
+    assert_same_tree(&src, &dst);
+    // Sector padding on the large file must not inflate the progress total.
+    assert_eq!(stats.bytes_done.load(Ordering::Relaxed), stats.total_bytes.load(Ordering::Relaxed));
+    // Every copy path keeps the source's modified time.
+    for file in ["small/5.txt", "medium/a.bin", "large/big.iso"] {
+        let modified = |root: &Path| fs::metadata(root.join(file)).unwrap().modified().unwrap();
+        assert_eq!(modified(&src), modified(&dst), "{file}");
+    }
+}
+
+#[test]
+fn if_newer_skips_unchanged_and_copies_updated() {
+    let scratch = Scratch::new("ifnewer");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("one.txt"), 1000, 1);
+    write_file(&src.join("two.txt"), 2000, 2);
+    run(&job(&src, &dst, CopyOptions::default())).unwrap();
+
+    let again = run(&job(&src, &dst, CopyOptions::default())).unwrap();
+    assert!(again.iter().all(|r| matches!(r.status, CopyStatus::Skipped)));
+
+    std::thread::sleep(Duration::from_millis(20));
+    let mut file = fs::OpenOptions::new().append(true).open(src.join("two.txt")).unwrap();
+    file.write_all(b"changed").unwrap();
+    drop(file);
+
+    let updated = run(&job(&src, &dst, CopyOptions::default())).unwrap();
+    let copied: Vec<_> = updated
+        .iter()
+        .filter(|r| matches!(r.status, CopyStatus::Success))
+        .map(|r| r.entry.relative_path.clone())
+        .collect();
+    assert_eq!(copied, vec![PathBuf::from("two.txt")]);
+    assert_same_tree(&src, &dst);
+}
+
+#[test]
+fn never_mode_keeps_existing_files() {
+    let scratch = Scratch::new("never");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("keep.txt"), 500, 1);
+    write_file(&dst.join("keep.txt"), 10, 9);
+    let options = CopyOptions { overwrite: OverwriteMode::Never, ..Default::default() };
+    run(&job(&src, &dst, options)).unwrap();
+    assert_eq!(fs::metadata(dst.join("keep.txt")).unwrap().len(), 10);
+}
+
+#[test]
+fn move_removes_sources_after_copy() {
+    let scratch = Scratch::new("move");
+    let (src, dst, reference) = (scratch.0.join("src"), scratch.0.join("dst"), scratch.0.join("reference"));
+    for root in [&src, &reference] {
+        write_file(&root.join("a/one.bin"), 300_000, 4);
+        write_file(&root.join("a/b/two.txt"), 1200, 5);
+    }
+
+    let options = CopyOptions { move_files: true, ..Default::default() };
+    let results = run(&job(&src, &dst, options)).unwrap();
+
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)));
+    assert!(!src.exists(), "source folder should be gone after a move");
+    assert_same_tree(&reference, &dst);
+}
+
+#[test]
+fn dry_run_copies_nothing() {
+    let scratch = Scratch::new("dryrun");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("a/one.txt"), 100, 1);
+    write_file(&src.join("two.txt"), 200, 2);
+
+    let options = CopyOptions { dry_run: true, move_files: true, ..Default::default() };
+    let results = run(&job(&src, &dst, options)).unwrap();
+
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Planned)));
+    assert!(!dst.exists(), "a dry run must not create the destination");
+    assert!(src.join("two.txt").exists(), "a dry-run move must not delete sources");
+}
+
+#[test]
+fn retry_copies_a_file_that_was_briefly_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let scratch = Scratch::new("retry");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("locked.bin"), 500_000, 8);
+
+    // Hold the file with no sharing, as an antivirus scan or open editor might.
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(src.join("locked.bin")).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(lock);
+    });
+
+    let results = run(&job(&src, &dst, CopyOptions::default())).unwrap();
+    release.join().unwrap();
+
+    assert!(matches!(results[0].status, CopyStatus::Success), "{:?}", results[0].status);
+    assert_same_tree(&src, &dst);
+}
+
+#[test]
+fn cancel_leaves_no_partial_large_file() {
+    let scratch = Scratch::new("cancel");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("big.iso"), 160 * 1024 * 1024, 6);
+
+    let stats = Arc::new(JobStats::default());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let copy = {
+        let (stats, cancel, job) = (stats.clone(), cancel.clone(), job(&src, &dst, CopyOptions::default()));
+        std::thread::spawn(move || engine::execute_job(&job, stats, cancel))
+    };
+
+    // Freeze the copy part-way through, then cancel it.
+    while stats.bytes_done.load(Ordering::Relaxed) == 0 && !copy.is_finished() {
+        std::thread::yield_now();
+    }
+    stats.paused.store(true, Ordering::Relaxed);
+    cancel.store(true, Ordering::Relaxed);
+
+    let result = copy.join().unwrap();
+    assert!(result.is_err(), "a cancelled job should report an error");
+    assert!(!dst.join("big.iso").exists(), "the partial file should be removed");
+}
