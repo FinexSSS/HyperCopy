@@ -1,12 +1,18 @@
 # HyperCopy — Project State
 
-**Updated:** 2026-10-25
+**Updated:** 2026-11-29
 
 HyperCopy is a Windows file copier with a Rust transfer engine and a Tauri progress window. Explorer integration uses the normal clipboard, so the user can choose **Paste with HyperCopy** or keep using Explorer's regular **Paste**.
 
 ## Current work
 
 The 2026-10-18 fixes (clipboard handle, overwrite and move options, pause/resume, animated window) now build and are covered by tests. Built with Rust 1.99 on the `x86_64-pc-windows-gnu` toolchain; `cargo test -p hypercopy` runs 9 tests, all passing.
+
+Fixed on 2026-11-29 (found by the new Windows CI, which builds and runs `cargo test -p hypercopy`):
+
+- **Large copies could stop early and still report success.** Reads were refilled only when a read finished, so when writes held all 16 buffers no read was queued and the copy ended after 64 MB, with the file then truncated to its full size. With `--verify` the mismatch was caught and retried; without it (the Explorer paste flow) the copy was silently incomplete. The read queue is now refilled after every batch of completions; `large_copy_without_verify_is_complete` covers it. Installers built before this fix have the bug and should be rebuilt.
+- IOCP wait timeouts were treated as errors: the windows crate reports WAIT_TIMEOUT as the HRESULT `0x80070102`, not `258`. A real port failure now cancels pending I/O and goes through normal cleanup instead of returning early.
+- New `--overwrite if-different` (`OverwriteMode::IfDifferent`): copy only when size or content hash differ.
 
 Fixed on 2026-10-25:
 
