@@ -124,6 +124,18 @@ fn if_newer_skips_unchanged_and_copies_updated() {
 }
 
 #[test]
+fn large_copy_without_verify_is_complete() {
+    // Regression: reads were refilled only after a read finished, so when writes held every
+    // buffer the unbuffered copy could stop at 64 MB and still report success.
+    let scratch = Scratch::new("large-noverify");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("big.bin"), 150 * 1024 * 1024 + 4321, 5);
+    let results = run(&job(&src, &dst, CopyOptions::default())).unwrap();
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)), "{results:#?}");
+    assert_same_tree(&src, &dst);
+}
+
+#[test]
 fn if_different_compares_content_not_dates() {
     let scratch = Scratch::new("ifdifferent");
     let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));

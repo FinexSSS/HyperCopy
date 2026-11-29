@@ -33,6 +33,36 @@ use crate::types::*;
 /// 4. Submits concurrent read operations to saturate the disk queue
 /// 5. Writes completed reads immediately
 /// 6. Computes xxHash3 in-flight if verification is enabled
+/// Queues an overlapped read of `len` bytes at `offset` into pool buffer `buf_idx`.
+/// If the read cannot be started, the buffer is released and the error returned.
+fn queue_read(
+    src_handle: HANDLE,
+    buffer_pool: &mut BufferPool,
+    buf_idx: usize,
+    offset: u64,
+    len: u32,
+) -> std::result::Result<(), String> {
+    let ctx_ptr = Box::into_raw(IoContext::new_read(buf_idx, offset, len));
+    let result = unsafe {
+        ReadFile(
+            src_handle,
+            Some(std::slice::from_raw_parts_mut(buffer_pool.get_raw_ptr(buf_idx), len as usize)),
+            None,
+            Some(&mut (*ctx_ptr).overlapped as *mut OVERLAPPED),
+        )
+    };
+    match result {
+        Ok(()) => Ok(()),
+        // ERROR_IO_PENDING is the normal result for overlapped I/O.
+        Err(e) if e.code().0 as u32 == 0x800703E5 => Ok(()),
+        Err(e) => {
+            unsafe { drop(Box::from_raw(ctx_ptr)) };
+            buffer_pool.release(buf_idx);
+            Err(format!("ReadFile failed at offset {}: {}", offset, e))
+        }
+    }
+}
+
 pub fn copy_unbuffered(
     entry: &FileEntry,
     dest_path: &Path,
@@ -128,7 +158,6 @@ pub fn copy_unbuffered(
     // ── The Copy Loop ──
     let mut read_offset: u64 = 0;
     let mut write_pending: usize = 0;
-    let mut reads_complete = false;
     // The first I/O failure. Once set, outstanding operations are cancelled and
     // drained, and the caller falls back to a buffered copy.
     let mut io_error: Option<String> = None;
@@ -186,10 +215,6 @@ pub fn copy_unbuffered(
         } else {
             break; // No buffers available, wait for completions
         }
-    }
-
-    if read_offset >= aligned_file_size {
-        reads_complete = true;
     }
 
     // ── Process completions ──
@@ -301,63 +326,6 @@ pub fn copy_unbuffered(
                         }
                     }
 
-                    // Submit next read if we haven't read everything yet and not cancelled
-                    if !reads_complete && !aborting {
-                        if read_offset < aligned_file_size {
-                            if let Some((buf_idx, _)) = buffer_pool.acquire() {
-                                let bytes_to_read = std::cmp::min(
-                                    buffer_size as u64,
-                                    aligned_file_size - read_offset,
-                                ) as u32;
-
-                                let rd_ctx =
-                                    IoContext::new_read(buf_idx, read_offset, bytes_to_read);
-                                let rd_ptr = Box::into_raw(rd_ctx);
-
-                                let result = unsafe {
-                                    ReadFile(
-                                        src_handle,
-                                        Some(std::slice::from_raw_parts_mut(
-                                            buffer_pool.get_raw_ptr(buf_idx),
-                                            bytes_to_read as usize,
-                                        )),
-                                        None,
-                                        Some(
-                                            &mut (*(rd_ptr as *mut IoContext)).overlapped
-                                                as *mut OVERLAPPED,
-                                        ),
-                                    )
-                                };
-
-                                match result {
-                                    Ok(()) => {
-                                        write_pending += 1;
-                                    }
-                                    Err(e) => {
-                                        let code = e.code().0 as u32;
-                                        if code == 0x800703E5 {
-                                            write_pending += 1;
-                                        } else {
-                                            unsafe {
-                                                let _ =
-                                                    Box::from_raw(rd_ptr as *mut IoContext);
-                                            }
-                                            buffer_pool.release(buf_idx);
-                                            io_error = Some(format!(
-                                                "ReadFile failed at offset {}: {}",
-                                                read_offset, e
-                                            ));
-                                        }
-                                    }
-                                }
-
-                                read_offset += bytes_to_read as u64;
-                            }
-                        }
-                        if read_offset >= aligned_file_size {
-                            reads_complete = true;
-                        }
-                    }
                 }
                 IoOpType::Write => {
                     // Write completed → release the buffer and update stats.
@@ -372,6 +340,26 @@ pub fn copy_unbuffered(
                         stats.bytes_done.fetch_add(bytes, Ordering::Relaxed);
                         counted += bytes;
                     }
+                }
+            }
+        }
+
+        // Keep the read queue full. A finished write frees a buffer as well as a finished
+        // read; refilling only after reads could stop the copy early while writes held
+        // every buffer, leaving a truncated file that was still reported as copied.
+        while !aborting && io_error.is_none() && read_offset < aligned_file_size {
+            let Some((buf_idx, _)) = buffer_pool.acquire() else {
+                break;
+            };
+            let len = std::cmp::min(buffer_size as u64, aligned_file_size - read_offset) as u32;
+            match queue_read(src_handle, &mut buffer_pool, buf_idx, read_offset, len) {
+                Ok(()) => {
+                    write_pending += 1;
+                    read_offset += len as u64;
+                }
+                Err(error) => {
+                    io_error = Some(error);
+                    break;
                 }
             }
         }
