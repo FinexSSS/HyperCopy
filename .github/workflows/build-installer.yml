@@ -1,0 +1,44 @@
+name: Build installer
+
+# Builds the NSIS installer and the portable zip and uploads them as workflow artifacts.
+# Publishing a release is a separate, manual step.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The installer hook ships WebView2Loader.dll, which only windows-gnu builds produce.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: hypercopy-ui/package-lock.json
+      - run: npm ci
+        working-directory: hypercopy-ui
+      - run: npm run tauri build
+        working-directory: hypercopy-ui
+      - name: Make the portable zip
+        shell: pwsh
+        run: |
+          $version = (Get-Content hypercopy-ui/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $exe = if (Test-Path target/release/HyperCopy.exe) { "target/release/HyperCopy.exe" } else { "target/release/hypercopy-ui.exe" }
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item $exe portable/HyperCopy.exe
+          Copy-Item target/release/WebView2Loader.dll, installers/register.bat, installers/unregister.bat portable/
+          Compress-Archive portable/* "HyperCopy_${version}_x64_portable.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hypercopy-windows
+          path: |
+            target/release/bundle/nsis/*.exe
+            HyperCopy_*_portable.zip
+          if-no-files-found: error

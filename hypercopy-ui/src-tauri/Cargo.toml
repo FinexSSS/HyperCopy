@@ -1,6 +1,6 @@
 [package]
 name = "hypercopy-ui"
-version = "0.1.0"
+version = "0.1.1"
 description = "HyperCopy progress window and Explorer integration"
 authors = ["Shahariar Akram <https://www.facebook.com/shahariar.akram.7>"]
 edition = "2021"
