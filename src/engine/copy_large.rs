@@ -195,6 +195,7 @@ pub fn copy_unbuffered(
     // ── Process completions ──
     let mut cancelled = false;
     let mut aborting = false;
+    let mut port_failed = false;
     while write_pending > 0 {
         let _ = stats.wait_while_paused(cancel);
         if !cancelled && cancel.load(Ordering::Relaxed) {
@@ -208,7 +209,23 @@ pub fn copy_unbuffered(
             }
         }
 
-        let completions = iocp.get_completions(5000)?;
+        let completions = match iocp.get_completions(5000) {
+            Ok(events) => events,
+            Err(error) => {
+                // The completion port itself failed, so pending operations may never be
+                // reported. Cancel them and leave through the cleanup below, which removes
+                // the partial file and takes its bytes back out of the progress total.
+                if io_error.is_none() {
+                    io_error = Some(error.to_string());
+                }
+                unsafe {
+                    let _ = windows::Win32::System::IO::CancelIoEx(src_handle, None);
+                    let _ = windows::Win32::System::IO::CancelIoEx(dst_handle, None);
+                }
+                port_failed = true;
+                break;
+            }
+        };
 
         for event in completions {
             if event.overlapped.is_null() {
@@ -358,6 +375,12 @@ pub fn copy_unbuffered(
                 }
             }
         }
+    }
+
+    if port_failed && write_pending > 0 {
+        // The kernel may still write into the buffers of operations that were never
+        // reported, so they must not be freed: leaking them is the safe choice.
+        std::mem::forget(buffer_pool);
     }
 
     // ── Close handles ──

@@ -81,10 +81,11 @@ impl CompletionPort {
                 Ok(events)
             }
             Err(e) => {
-                // WAIT_TIMEOUT is not an error — it just means no completions yet
+                // WAIT_TIMEOUT is not an error — it just means no completions yet.
+                // The windows crate reports Win32 errors as HRESULTs, so WAIT_TIMEOUT (258)
+                // arrives as 0x80070102; comparing with 258 alone never matched.
                 let code = e.code().0 as u32;
-                if code == 258 {
-                    // WAIT_TIMEOUT
+                if code == 0x8007_0102 || code == 258 {
                     Ok(Vec::new())
                 } else {
                     Err(anyhow::anyhow!("GetQueuedCompletionStatusEx failed: {}", e))
