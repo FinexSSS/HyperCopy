@@ -36,7 +36,7 @@ Dataset: `2026` — 160,998 files, 23.96 GB.
 
 ## Install and use
 
-- **Installer:** run `HyperCopy_0.1.0_x64-setup.exe` (from the GitHub release, or `target/release/bundle/nsis/` after `npm run tauri build`). Its NSIS hook starts the per-user clipboard watcher. The older `installers/hypercopy-ui_*` builds predate the 2026-10-25 fixes.
+- **Installer:** run `HyperCopy_0.1.1_x64-setup.exe` (from the GitHub release, or `target/release/bundle/nsis/` after `npm run tauri build`). The *Build installer* workflow builds it and the portable zip on Windows with Rust 1.99 (windows-gnu); newer Cargo breaks tauri-build 2.6.3's WebView2Loader.dll copy. Its NSIS hook starts the per-user clipboard watcher. The older `installers/hypercopy-ui_*` builds predate the 2026-10-25 fixes.
 - **Portable:** keep `HyperCopy.exe` and `WebView2Loader.dll` with `register.bat`, run `register.bat`, and run `unregister.bat` to remove integration. The release's portable zip has this layout.
 - In Explorer, use normal **Copy** or **Cut**. At the destination, right-click the folder or its background and choose **Paste with HyperCopy**. The regular Explorer **Paste** command remains available separately.
 - On Windows 11, the legacy context menu entry may be under **Show more options**.
