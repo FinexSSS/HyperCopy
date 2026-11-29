@@ -417,6 +417,12 @@ fn should_copy_entry(entry: &FileEntry, destination: &Path, mode: OverwriteMode)
                 (Some(source), Some(destination)) if source > destination
             ))
         }
+        OverwriteMode::IfDifferent => {
+            if entry.size != destination_metadata.len() {
+                return Ok(true);
+            }
+            Ok(verify::hash_file(&entry.source_path)? != verify::hash_file(destination)?)
+        }
     }
 }
 

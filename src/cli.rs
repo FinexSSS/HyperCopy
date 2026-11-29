@@ -72,6 +72,8 @@ pub enum OverwriteArg {
     Never,
     /// Overwrite only if source is newer
     IfNewer,
+    /// Overwrite only if the content differs (size, then hash)
+    IfDifferent,
 }
 
 impl CliArgs {
@@ -101,6 +103,7 @@ impl CliArgs {
             OverwriteArg::Always => OverwriteMode::Always,
             OverwriteArg::Never => OverwriteMode::Never,
             OverwriteArg::IfNewer => OverwriteMode::IfNewer,
+            OverwriteArg::IfDifferent => OverwriteMode::IfDifferent,
         };
 
         CopyJob {

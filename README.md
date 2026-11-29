@@ -31,7 +31,7 @@ always use buffered I/O.
 ## Safe by default
 
 - **Never replaces a newer file.** Existing files are replaced only when the source is newer
-  (`--overwrite if-newer`); `always` and `never` are available too.
+  (`--overwrite if-newer`); `always`, `never` and `if-different` (compare size, then content hash) are available too.
 - **Keeps file dates.** Copies keep the source's modified and created times, as Explorer does.
 - **No half-copied files.** If a copy is cancelled or fails, the partial destination file is deleted,
   so it can't later pass for a finished copy.
@@ -74,7 +74,7 @@ hypercopy-cli <SOURCE> <DEST> [options]
 
   -v, --verify            Verify copied files with xxHash3
   -m, --move              Delete each source after its copy succeeds
-      --overwrite <MODE>  always | never | if-newer (default)
+      --overwrite <MODE>  always | never | if-newer (default) | if-different
       --dry-run           Show what would be copied, change nothing
       --retry <N>         Retry rounds for failed files (default 3)
   -t, --threads <N>       Threads for small-file batches

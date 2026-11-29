@@ -124,6 +124,30 @@ fn if_newer_skips_unchanged_and_copies_updated() {
 }
 
 #[test]
+fn if_different_compares_content_not_dates() {
+    let scratch = Scratch::new("ifdifferent");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("same.txt"), 1500, 1);
+    write_file(&src.join("edited.txt"), 1500, 2);
+    let options = || CopyOptions { overwrite: OverwriteMode::IfDifferent, ..Default::default() };
+    run(&job(&src, &dst, options())).unwrap();
+
+    // Both sources become newer, but only one changes content (keeping its size).
+    std::thread::sleep(Duration::from_millis(20));
+    write_file(&src.join("same.txt"), 1500, 1);
+    write_file(&src.join("edited.txt"), 1500, 3);
+
+    let results = run(&job(&src, &dst, options())).unwrap();
+    let copied: Vec<_> = results
+        .iter()
+        .filter(|r| matches!(r.status, CopyStatus::Success))
+        .map(|r| r.entry.relative_path.clone())
+        .collect();
+    assert_eq!(copied, vec![PathBuf::from("edited.txt")]);
+    assert_same_tree(&src, &dst);
+}
+
+#[test]
 fn never_mode_keeps_existing_files() {
     let scratch = Scratch::new("never");
     let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));

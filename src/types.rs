@@ -73,6 +73,9 @@ pub enum OverwriteMode {
     Never,
     /// Overwrite only if the source is newer.
     IfNewer,
+    /// Overwrite only if the content differs: a different size, or the same size with a
+    /// different xxh3 hash. Dates are ignored, so re-copying an unchanged file is skipped.
+    IfDifferent,
     /// Ask user (only in TUI mode).
     Ask,
 }

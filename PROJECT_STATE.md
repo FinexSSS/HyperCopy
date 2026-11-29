@@ -1,4 +1,4 @@
-﻿# HyperCopy — Project State
+# HyperCopy — Project State
 
 **Updated:** 2026-10-25
 
@@ -41,7 +41,7 @@ The clipboard flow supports filesystem paths in `CF_HDROP`. Virtual clipboard it
 
 ## Next improvements
 
-- Add a conflict prompt with Replace, Skip, and Compare choices.
+- Add a conflict prompt with Replace, Skip, and Compare choices to the desktop app. The engine side of Compare exists: `OverwriteMode::IfDifferent` (`--overwrite if-different` in the CLI) copies only when size or xxh3 hash differ (added 2026-11-29, covered by `if_different_compares_content_not_dates`).
 - Benchmark HDD, SATA SSD, NVMe, and network destinations before changing I/O thresholds.
 - Add user settings for verification, concurrency, and transfer presets.
 - Consider plugin hooks for pre-copy filters and post-copy actions after the job and settings APIs stabilize. A general plugin loader would be premature now.
