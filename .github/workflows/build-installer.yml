@@ -13,9 +13,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The installer hook ships WebView2Loader.dll, which only windows-gnu builds produce.
+      # Pinned to 1.99: newer Cargo nests build-script output one folder deeper, and
+      # tauri-build 2.6.3 then cannot find target/release/build to copy that DLL.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
+          toolchain: 1.99.0-x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v7
         with:
