@@ -9,10 +9,10 @@ updates:
       actions:
         patterns: ["*"]
 
-  # Rust crates, including the desktop app's Tauri crates: minor and patch updates, batched
-  # monthly. CI tests the copy engine; to check the desktop app, run the "Build installer"
-  # workflow on the pull request's branch. Major versions are upgraded by hand.
-  # (The UI's npm packages are not updated automatically.)
+  # Rust crates: minor and patch updates, batched monthly and tested by CI. Major versions are
+  # upgraded by hand. The tauri* crates are left out: Tauri refuses to build unless they are on
+  # the same minor version as the UI's @tauri-apps npm packages, so the two are upgraded together
+  # by hand and checked with the "Build installer" workflow.
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -23,3 +23,4 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      - dependency-name: "tauri*"
