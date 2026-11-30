@@ -9,7 +9,10 @@ updates:
       actions:
         patterns: ["*"]
 
-  # Rust crates of the copy engine (the desktop UI is built only for releases, so it is left out): minor and patch updates, batched monthly and tested by CI. Major versions are upgraded by hand.
+  # Rust crates, including the desktop app's Tauri crates: minor and patch updates, batched
+  # monthly. CI tests the copy engine; to check the desktop app, run the "Build installer"
+  # workflow on the pull request's branch. Major versions are upgraded by hand.
+  # (The UI's npm packages are not updated automatically.)
   - package-ecosystem: cargo
     directory: /
     schedule:
