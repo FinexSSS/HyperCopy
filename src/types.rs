@@ -76,6 +76,9 @@ pub enum OverwriteMode {
     /// Overwrite only if the content differs: a different size, or the same size with a
     /// different xxh3 hash. Dates are ignored, so re-copying an unchanged file is skipped.
     IfDifferent,
+    /// Keep both: copy under a free name, "name (2).ext", or "name - Copy.ext" when the
+    /// existing file is the source itself (a copy into the folder it is already in).
+    KeepBoth,
     /// Ask user (only in TUI mode).
     Ask,
 }
