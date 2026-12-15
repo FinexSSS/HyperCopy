@@ -1,11 +1,12 @@
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
-use hypercopy::types::{CopyJob, CopyOptions, JobStats, OverwriteMode, CopyStatus};
+use hypercopy::types::{CopyJob, JobStats, OverwriteMode, CopyStatus};
 use hypercopy::engine;
+use hypercopy::paste;
 use hypercopy::scanner;
 
 
@@ -293,7 +294,15 @@ extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> *mut std::ffi::c_void;
 }
 
-fn get_files_from_clipboard() -> Option<(Vec<PathBuf>, String)> {
+/// Files and folders copied or cut in Explorer.
+#[derive(Clone, Serialize)]
+struct ClipboardFiles {
+    sources: Vec<String>,
+    /// Cut rather than copied.
+    is_move: bool,
+}
+
+fn get_files_from_clipboard() -> Option<ClipboardFiles> {
     unsafe {
         let mut clipboard_opened = false;
         for _ in 0..5 {
@@ -361,28 +370,35 @@ fn get_files_from_clipboard() -> Option<(Vec<PathBuf>, String)> {
         }
 
         CloseClipboard();
-        
+
         if paths.is_empty() {
             None
         } else {
-            Some((paths, operation))
+            Some(ClipboardFiles {
+                sources: paths.iter().map(|path| path.to_string_lossy().into_owned()).collect(),
+                is_move: operation == "move",
+            })
         }
     }
 }
 
 struct AppState {
     active_job: Mutex<Option<ActiveJobState>>,
-    initial_source: Mutex<Option<String>>,
-    initial_dest: Mutex<Option<String>>,
-    initial_move: Mutex<bool>,
-    auto_start: Mutex<bool>,
-    clipboard_sources: Mutex<Option<Vec<String>>>,
+    launch: Launch,
 }
 
-#[allow(dead_code)]
 struct ActiveJobState {
     cancel: Arc<AtomicBool>,
     stats: Arc<JobStats>,
+}
+
+/// How HyperCopy was opened.
+#[derive(Clone, Serialize)]
+struct Launch {
+    /// The folder "Paste with HyperCopy" was chosen on; `None` when opened from the Start menu.
+    paste_destination: Option<String>,
+    /// What was on the clipboard at startup.
+    clipboard: Option<ClipboardFiles>,
 }
 
 #[derive(Clone, Serialize)]
@@ -397,128 +413,134 @@ struct ProgressPayload {
     paused: bool,
 }
 
-#[derive(Deserialize)]
-struct GuiCopyOptions {
-    verify: bool,
-    move_files: bool,
-    overwrite: bool,
+/// What a paste would run into, for the conflict prompt.
+#[derive(Serialize)]
+struct PastePreview {
+    /// Items with something to do: none when every item is moved into the folder it is in.
+    items: usize,
+    /// Destination files that already exist.
+    conflicts: usize,
+    /// The first few of them, relative to the paste folder.
+    examples: Vec<String>,
 }
 
-#[tauri::command]
-fn start_copy(
+#[derive(Clone, Serialize)]
+struct Failure {
+    path: String,
+    error: String,
+}
+
+/// How a transfer ended.
+#[derive(Clone, Serialize)]
+struct TransferSummary {
+    skipped: usize,
+    failures: Vec<Failure>,
+    cancelled: bool,
+}
+
+fn to_paths(sources: &[String]) -> Vec<PathBuf> {
+    sources.iter().map(PathBuf::from).collect()
+}
+
+/// The folder from `--paste "%V"`. For a drive root Explorer gives "D:\", and the backslash
+/// before the closing quote escapes it, so the argument arrives as `D:"`, plus anything after
+/// it on the command line, such as a trailing space. A Windows folder name cannot end in a
+/// quote or a space, so both are trimmed.
+fn paste_folder_arg(arg: &str) -> String {
+    let folder = arg.trim_end_matches(|c: char| c == '"' || c.is_whitespace());
+    if folder.ends_with(':') {
+        format!("{folder}\\")
+    } else {
+        folder.to_string()
+    }
+}
+
+/// Sends progress to the window ten times a second until the transfer ends.
+fn spawn_progress_emitter(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    source: String,
-    destination: String,
-    options: GuiCopyOptions,
-) -> Result<(), String> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let is_done = Arc::new(AtomicBool::new(false));
-    let stats = Arc::new(JobStats::default());
-    
-    {
-        let mut active = state.active_job.lock().unwrap();
-        *active = Some(ActiveJobState {
-            cancel: cancel.clone(),
-            stats: stats.clone(),
-        });
-    }
-    
-    let src_path = PathBuf::from(source);
-    let mut dest_path = PathBuf::from(destination);
-    
-    if src_path.is_dir() {
-        if let Some(name) = src_path.file_name() {
-            dest_path.push(name);
+    stats: Arc<JobStats>,
+    cancel: Arc<AtomicBool>,
+    is_done: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || loop {
+        let current_file = stats
+            .dynamic_info
+            .lock()
+            .unwrap()
+            .current_file
+            .clone()
+            .unwrap_or_default();
+        let payload = ProgressPayload {
+            percent: stats.percent_complete(),
+            bytes_done: stats.bytes_done.load(Ordering::Relaxed),
+            total_bytes: stats.total_bytes.load(Ordering::Relaxed),
+            speed_bps: stats.speed_bps.load(Ordering::Relaxed),
+            current_file,
+            files_done: stats.files_done.load(Ordering::Relaxed),
+            total_files: stats.total_files.load(Ordering::Relaxed),
+            paused: stats.paused.load(Ordering::Relaxed),
+        };
+        let _ = app.emit("copy-progress", payload);
+
+        if is_done.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    });
+}
+
+/// Runs the paste jobs one after another and sums up how they went.
+fn run_jobs(jobs: &[CopyJob], stats: &Arc<JobStats>, cancel: &Arc<AtomicBool>) -> TransferSummary {
+    // Totals for every item up front, so progress covers the whole paste.
+    let (mut total_files, mut total_bytes) = (0u64, 0u64);
+    for job in jobs {
+        if let Ok(entries) = scanner::scan(&job.source, job.options.recursive) {
+            total_files += entries.iter().filter(|e| !e.is_directory).count() as u64;
+            total_bytes += entries.iter().map(|e| e.size).sum::<u64>();
         }
     }
+    stats.total_files.store(total_files, Ordering::Relaxed);
+    stats.total_bytes.store(total_bytes, Ordering::Relaxed);
 
-    let job = CopyJob {
-        source: src_path,
-        destination: dest_path,
-        options: CopyOptions {
-            recursive: true,
-            verify: options.verify,
-            move_files: options.move_files,
-            no_tui: true,
-            overwrite: if options.overwrite { OverwriteMode::Always } else { OverwriteMode::IfNewer },
-            ..Default::default()
-        },
-    };
-
-    let app_clone = app.clone();
-    let stats_clone = stats.clone();
-    let cancel_clone = cancel.clone();
-    let is_done_clone = is_done.clone();
-
-    std::thread::spawn(move || {
-        let result = engine::execute_job(&job, stats_clone, cancel_clone);
-        
-        if let Some(state) = app_clone.try_state::<AppState>() {
-            let mut active = state.active_job.lock().unwrap();
-            *active = None;
+    let mut summary = TransferSummary { skipped: 0, failures: Vec::new(), cancelled: false };
+    for job in jobs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
         }
-
-        match result {
+        // Paths as the user sees them in the paste folder: "Photos\a.jpg", "report.txt".
+        let item = PathBuf::from(job.destination.file_name().unwrap_or_default());
+        let source_is_dir = job.source.is_dir();
+        let shown = |relative: &Path| {
+            if source_is_dir { item.join(relative) } else { relative.to_path_buf() }
+        };
+        match engine::execute_job(job, stats.clone(), cancel.clone()) {
             Ok(results) => {
-                let failed = results.iter().filter(|r| matches!(r.status, CopyStatus::Failed(_))).count();
-                let skipped = results.iter().filter(|r| matches!(r.status, CopyStatus::Skipped)).count();
-                if failed > 0 {
-                    log_debug(&format!("start_copy: completed with {} errors", failed));
-                    for r in &results {
-                        if let CopyStatus::Failed(ref err) = r.status {
-                            log_debug(&format!("  FAILED file: {:?} -> {}", r.entry.relative_path, err));
-                        }
+                for result in results {
+                    match result.status {
+                        CopyStatus::Skipped => summary.skipped += 1,
+                        CopyStatus::Failed(error) => summary.failures.push(Failure {
+                            path: shown(&result.entry.relative_path).display().to_string(),
+                            error,
+                        }),
+                        _ => {}
                     }
-                    let _ = app_clone.emit("copy-error", format!("Completed with {} errors", failed));
-                } else {
-                    let _ = app_clone.emit("copy-finished", skipped);
                 }
             }
-            Err(e) => {
-                log_debug(&format!("start_copy failed with error: {}", e));
-                let _ = app_clone.emit("copy-error", e.to_string());
-            }
+            Err(error) if !cancel.load(Ordering::Relaxed) => summary.failures.push(Failure {
+                path: job.source.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                error: error.to_string(),
+            }),
+            Err(_) => {}
         }
-        is_done_clone.store(true, Ordering::SeqCst);
-    });
-
-    let stats_clone_emit = stats.clone();
-    let cancel_clone_emit = cancel.clone();
-    let is_done_emit = is_done.clone();
-    let app_clone_emit = app.clone();
-    std::thread::spawn(move || {
-        loop {
-            let bytes_done = stats_clone_emit.bytes_done.load(Ordering::Relaxed);
-            let speed = stats_clone_emit.speed_bps.load(Ordering::Relaxed);
-            
-            let current_file = {
-                let dynamic = stats_clone_emit.dynamic_info.lock().unwrap();
-                dynamic.current_file.clone().unwrap_or_default()
-            };
-            
-            let payload = ProgressPayload {
-                percent: stats_clone_emit.percent_complete(),
-                bytes_done,
-                total_bytes: stats_clone_emit.total_bytes.load(Ordering::Relaxed),
-                speed_bps: speed,
-                current_file,
-                files_done: stats_clone_emit.files_done.load(Ordering::Relaxed),
-                total_files: stats_clone_emit.total_files.load(Ordering::Relaxed),
-                paused: stats_clone_emit.paused.load(Ordering::Relaxed),
-            };
-            
-            let _ = app_clone_emit.emit("copy-progress", payload);
-            
-            if is_done_emit.load(Ordering::Relaxed) || cancel_clone_emit.load(Ordering::Relaxed) {
-                break;
-            }
-            
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    });
-
-    Ok(())
+    }
+    summary.cancelled = cancel.load(Ordering::Relaxed);
+    log_debug(&format!(
+        "Transfer ended: {} skipped, {} failed, cancelled: {}",
+        summary.skipped,
+        summary.failures.len(),
+        summary.cancelled
+    ));
+    summary
 }
 
 fn log_debug(msg: &str) {
@@ -537,160 +559,74 @@ fn log_debug(msg: &str) {
 }
 
 #[tauri::command]
-fn start_clipboard_copy(
+fn get_launch(state: tauri::State<'_, AppState>) -> Launch {
+    state.launch.clone()
+}
+
+#[tauri::command]
+fn read_clipboard() -> Option<ClipboardFiles> {
+    get_files_from_clipboard()
+}
+
+/// Checks a paste before it starts. Merging into an existing folder scans it, so this runs
+/// off the main thread to keep the window responsive.
+#[tauri::command]
+async fn check_paste(
+    sources: Vec<String>,
+    destination: String,
+    is_move: bool,
+) -> Result<PastePreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let jobs = paste::paste_jobs(&to_paths(&sources), Path::new(&destination), is_move, OverwriteMode::IfNewer)
+            .map_err(|error| error.to_string())?;
+        let conflicts = paste::find_conflicts(&jobs).map_err(|error| error.to_string())?;
+        Ok(PastePreview {
+            items: jobs.len(),
+            conflicts: conflicts.len(),
+            examples: conflicts.iter().take(3).map(|path| path.display().to_string()).collect(),
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Starts a paste. `overwrite` is the answer to the conflict prompt.
+#[tauri::command]
+fn start_paste(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     sources: Vec<String>,
     destination: String,
     is_move: bool,
+    overwrite: String,
 ) -> Result<(), String> {
-    log_debug(&format!("start_clipboard_copy called. Sources: {:?}, Dest: {}, is_move: {}", sources, destination, is_move));
+    let overwrite = match overwrite.as_str() {
+        "replace" => OverwriteMode::Always,
+        "skip" => OverwriteMode::Never,
+        "keep-both" => OverwriteMode::KeepBoth,
+        "newer" => OverwriteMode::IfNewer,
+        other => return Err(format!("Unknown conflict choice: {other}")),
+    };
+    let jobs = paste::paste_jobs(&to_paths(&sources), Path::new(&destination), is_move, overwrite)
+        .map_err(|error| error.to_string())?;
+
     let cancel = Arc::new(AtomicBool::new(false));
-    let is_done = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(JobStats::default());
-    
-    {
-        let mut active = state.active_job.lock().unwrap();
-        *active = Some(ActiveJobState {
-            cancel: cancel.clone(),
-            stats: stats.clone(),
-        });
-    }
-    
-    let dest_dir = PathBuf::from(destination);
-    let mut jobs = Vec::new();
-
-    for src_str in sources {
-        let src_path = PathBuf::from(src_str);
-        let mut dest_path = dest_dir.clone();
-        if let Some(name) = src_path.file_name() {
-            dest_path.push(name);
-        }
-        jobs.push(CopyJob {
-            source: src_path,
-            destination: dest_path,
-            options: CopyOptions {
-                recursive: true,
-                verify: false,
-                move_files: is_move,
-                no_tui: true,
-                overwrite: OverwriteMode::IfNewer,
-                ..Default::default()
-            },
-        });
-    }
-
-    let app_clone = app.clone();
-    let stats_clone = stats.clone();
-    let cancel_clone = cancel.clone();
-    let is_done_clone = is_done.clone();
+    let is_done = Arc::new(AtomicBool::new(false));
+    *state.active_job.lock().unwrap() = Some(ActiveJobState {
+        cancel: cancel.clone(),
+        stats: stats.clone(),
+    });
+    spawn_progress_emitter(app.clone(), stats.clone(), cancel.clone(), is_done.clone());
 
     std::thread::spawn(move || {
-        log_debug("Background thread started in start_clipboard_copy");
-        // Pre-scan all sources to get accurate totals
-        let mut total_files = 0;
-        let mut total_bytes = 0;
-        for job in &jobs {
-            log_debug(&format!("Scanning: {:?}", job.source));
-            match scanner::scan(&job.source, job.options.recursive) {
-                Ok(entries) => {
-                    let files_count = entries.iter().filter(|e| !e.is_directory).count() as u64;
-                    let bytes_sum: u64 = entries.iter().map(|e| e.size).sum();
-                    log_debug(&format!("Scan result: {} files, {} bytes", files_count, bytes_sum));
-                    total_files += files_count;
-                    total_bytes += bytes_sum;
-                }
-                Err(e) => {
-                    log_debug(&format!("Scan failed for {:?}: {}", job.source, e));
-                }
-            }
+        let summary = run_jobs(&jobs, &stats, &cancel);
+        if let Some(state) = app.try_state::<AppState>() {
+            *state.active_job.lock().unwrap() = None;
         }
-        stats_clone.total_files.store(total_files, Ordering::Relaxed);
-        stats_clone.total_bytes.store(total_bytes, Ordering::Relaxed);
-
-        let mut has_errors = false;
-        let mut failed_count = 0;
-        let mut skipped_count = 0;
-
-        for job in &jobs {
-            if cancel_clone.load(Ordering::Relaxed) {
-                log_debug("Copy cancelled before job run");
-                break;
-            }
-            log_debug(&format!("Starting copy: {:?} to {:?}", job.source, job.destination));
-            let result = engine::execute_job(job, stats_clone.clone(), cancel_clone.clone());
-            match result {
-                Ok(results) => {
-                    let failed = results.iter().filter(|r| matches!(r.status, CopyStatus::Failed(_))).count();
-                    skipped_count += results.iter().filter(|r| matches!(r.status, CopyStatus::Skipped)).count();
-                    log_debug(&format!("Copy complete for {:?}. Failed files: {}", job.source, failed));
-                    for r in &results {
-                        if let CopyStatus::Failed(ref err) = r.status {
-                            log_debug(&format!("  FAILED file: {:?} -> {}", r.entry.relative_path, err));
-                        }
-                    }
-                    failed_count += failed;
-                }
-                Err(e) => {
-                    log_debug(&format!("Copy failed for {:?}: {}", job.source, e));
-                    has_errors = true;
-                }
-            }
-        }
-        
-        if let Some(state) = app_clone.try_state::<AppState>() {
-            let mut active = state.active_job.lock().unwrap();
-            *active = None;
-        }
-
-        if cancel_clone.load(Ordering::Relaxed) {
-            log_debug("Final state: Cancelled");
-            let _ = app_clone.emit("copy-error", "Operation cancelled by user".to_string());
-        } else if has_errors || failed_count > 0 {
-            log_debug(&format!("Final state: Finished with errors. has_errors: {}, failed_count: {}", has_errors, failed_count));
-            let _ = app_clone.emit("copy-error", format!("Completed with errors"));
-        } else {
-            log_debug("Final state: Success");
-            let _ = app_clone.emit("copy-finished", skipped_count);
-        }
-        is_done_clone.store(true, Ordering::SeqCst);
+        is_done.store(true, Ordering::SeqCst);
+        let _ = app.emit("copy-done", summary);
     });
-
-    let stats_clone_emit = stats.clone();
-    let cancel_clone_emit = cancel.clone();
-    let is_done_emit = is_done.clone();
-    let app_clone_emit = app.clone();
-    std::thread::spawn(move || {
-        loop {
-            let bytes_done = stats_clone_emit.bytes_done.load(Ordering::Relaxed);
-            let speed = stats_clone_emit.speed_bps.load(Ordering::Relaxed);
-            
-            let current_file = {
-                let dynamic = stats_clone_emit.dynamic_info.lock().unwrap();
-                dynamic.current_file.clone().unwrap_or_default()
-            };
-            
-            let payload = ProgressPayload {
-                percent: stats_clone_emit.percent_complete(),
-                bytes_done,
-                total_bytes: stats_clone_emit.total_bytes.load(Ordering::Relaxed),
-                speed_bps: speed,
-                current_file,
-                files_done: stats_clone_emit.files_done.load(Ordering::Relaxed),
-                total_files: stats_clone_emit.total_files.load(Ordering::Relaxed),
-                paused: stats_clone_emit.paused.load(Ordering::Relaxed),
-            };
-            
-            let _ = app_clone_emit.emit("copy-progress", payload);
-            
-            if is_done_emit.load(Ordering::Relaxed) || cancel_clone_emit.load(Ordering::Relaxed) {
-                break;
-            }
-            
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    });
-
     Ok(())
 }
 
@@ -714,41 +650,6 @@ fn toggle_copy_pause(state: tauri::State<'_, AppState>) -> Result<bool, String> 
     Ok(paused)
 }
 
-#[tauri::command]
-fn get_initial_source(state: tauri::State<'_, AppState>) -> Option<String> {
-    let initial = state.initial_source.lock().unwrap();
-    initial.clone()
-}
-
-#[tauri::command]
-fn get_initial_move(state: tauri::State<'_, AppState>) -> bool {
-    *state.initial_move.lock().unwrap()
-}
-
-#[tauri::command]
-fn get_initial_dest(state: tauri::State<'_, AppState>) -> Option<String> {
-    let dest = state.initial_dest.lock().unwrap();
-    dest.clone()
-}
-
-#[tauri::command]
-fn get_auto_start(state: tauri::State<'_, AppState>) -> bool {
-    *state.auto_start.lock().unwrap()
-}
-
-#[tauri::command]
-fn get_clipboard_sources(state: tauri::State<'_, AppState>) -> Option<Vec<String>> {
-    state.clipboard_sources.lock().unwrap().clone()
-}
-
-#[tauri::command]
-fn get_clipboard_files_check() -> Option<(Vec<String>, String)> {
-    get_files_from_clipboard().map(|(paths, op)| {
-        let path_strs = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
-        (path_strs, op)
-    })
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
@@ -766,47 +667,52 @@ pub fn run() {
         }
     }
 
-    let mut initial_src = None;
-    let mut initial_dest = None;
-    let mut initial_move = false;
-    let mut auto_start = false;
-    let mut clipboard_sources = None;
-
+    // Read the clipboard now: it may change while the window opens.
+    let mut launch = Launch { paste_destination: None, clipboard: None };
     if args.len() >= 3 && args[1] == "--paste" {
-        let dest = args[2].clone();
-        initial_dest = Some(dest);
-        if let Some((paths, op)) = get_files_from_clipboard() {
-            let path_strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            initial_src = path_strs.first().cloned();
-            initial_move = op == "move";
-            auto_start = true;
-            clipboard_sources = Some(path_strs);
-        }
+        launch.paste_destination = Some(paste_folder_arg(&args[2]));
+        launch.clipboard = get_files_from_clipboard();
     }
 
     tauri::Builder::default()
         .manage(AppState {
             active_job: Mutex::new(None),
-            initial_source: Mutex::new(initial_src),
-            initial_dest: Mutex::new(initial_dest),
-            initial_move: Mutex::new(initial_move),
-            auto_start: Mutex::new(auto_start),
-            clipboard_sources: Mutex::new(clipboard_sources),
+            launch,
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            // Closing the window mid-copy would end the process and leave a half-written file
+            // that later looks complete. Cancel instead: the engine deletes the partial file,
+            // and the page closes the window once the copy has stopped.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(job) = window.state::<AppState>().active_job.lock().unwrap().as_ref() {
+                    job.cancel.store(true, Ordering::SeqCst);
+                    api.prevent_close();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            start_copy,
-            start_clipboard_copy,
+            get_launch,
+            read_clipboard,
+            check_paste,
+            start_paste,
             cancel_copy,
-            toggle_copy_pause,
-            get_initial_source,
-            get_initial_move,
-            get_initial_dest,
-            get_auto_start,
-            get_clipboard_sources,
-            get_clipboard_files_check
+            toggle_copy_pause
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paste_folder_arg;
+
+    #[test]
+    fn paste_folder_arg_repairs_a_drive_root() {
+        assert_eq!(paste_folder_arg("D:\""), "D:\\");
+        assert_eq!(paste_folder_arg("D:\" "), "D:\\");
+        assert_eq!(paste_folder_arg("D:\\"), "D:\\");
+        assert_eq!(paste_folder_arg("C:\\Users\\me\\Backup"), "C:\\Users\\me\\Backup");
+    }
 }

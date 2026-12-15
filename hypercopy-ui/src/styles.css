@@ -21,6 +21,278 @@ body {
   overflow: hidden;
 }
 
+/* Views set their own display, which would otherwise override [hidden]. */
+[hidden] {
+  display: none !important;
+}
+
+.view {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.single-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.view-title {
+  font-size: 15px;
+  font-weight: 400;
+  margin-bottom: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+.primary-btn,
+.secondary-btn {
+  font: inherit;
+  border-radius: 4px;
+  padding: 6px 18px;
+  cursor: pointer;
+}
+
+.primary-btn {
+  background: var(--accent-color);
+  color: #ffffff;
+  border: 1px solid var(--accent-color);
+}
+
+.primary-btn:hover {
+  background: #1aa3ff;
+}
+
+.primary-btn:disabled {
+  background: #26333d;
+  border-color: #26333d;
+  color: #7d8b96;
+  cursor: default;
+}
+
+.secondary-btn {
+  background: transparent;
+  color: var(--text-main);
+  border: 1px solid var(--border-color);
+}
+
+.secondary-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.row-end {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+}
+
+/* ── Start screen ── */
+.home-view {
+  gap: 12px;
+}
+
+.home-title {
+  font-size: 18px;
+  font-weight: 300;
+}
+
+.field-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 4px;
+}
+
+.field-label {
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.field-actions {
+  display: flex;
+  gap: 14px;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--accent-color);
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.field-box {
+  border: 1px solid var(--border-color);
+  background-color: #1a1a1a;
+  border-radius: 4px;
+  padding: 6px 10px;
+}
+
+.field-value,
+.field-note {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.field-value {
+  font-size: 13px;
+}
+
+.field-note {
+  color: var(--text-muted);
+  font-size: 11px;
+  min-height: 1.3em;
+}
+
+.home-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: auto;
+}
+
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.segmented label {
+  position: relative;
+  padding: 5px 16px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.segmented label + label {
+  border-left: 1px solid var(--border-color);
+}
+
+.segmented input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.segmented label:has(input:checked) {
+  background-color: rgba(0, 150, 255, 0.18);
+  color: var(--text-main);
+}
+
+.segmented label:has(input:focus-visible) {
+  outline: 2px solid var(--accent-color);
+  outline-offset: -2px;
+}
+
+.hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.hint b {
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+/* ── Conflict prompt ── */
+.choices {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.choice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  font: inherit;
+  color: var(--text-main);
+  background-color: #1a1a1a;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 9px 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.choice:hover {
+  border-color: var(--accent-color);
+  background-color: rgba(0, 150, 255, 0.08);
+}
+
+.choice-title {
+  font-size: 13px;
+}
+
+.choice-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ── Result ── */
+.result-list {
+  list-style: none;
+  flex: 1;
+  min-height: 0;
+  margin: 10px 0 12px;
+  overflow-y: auto;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background-color: #1a1a1a;
+}
+
+.result-list,
+.result-list * {
+  user-select: text;
+}
+
+.result-list li {
+  padding: 6px 10px;
+  border-bottom: 1px solid #262626;
+}
+
+.result-list li:last-child {
+  border-bottom: none;
+}
+
+.result-path {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.result-error {
+  display: block;
+  font-size: 11px;
+  color: #ff8a80;
+}
+
 .copy-dialog {
   padding: 16px;
   display: flex;

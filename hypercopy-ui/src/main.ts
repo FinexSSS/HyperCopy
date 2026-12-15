@@ -1,26 +1,106 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 
-let sourcePath = "";
-let destPath = "";
+type ClipboardFiles = { sources: string[]; is_move: boolean };
+type Launch = { paste_destination: string | null; clipboard: ClipboardFiles | null };
+type PastePreview = { items: number; conflicts: number; examples: string[] };
+type Overwrite = "replace" | "keep-both" | "newer" | "skip";
+type Failure = { path: string; error: string };
+type TransferSummary = { skipped: number; failures: Failure[]; cancelled: boolean };
+type Progress = {
+  percent: number;
+  bytes_done: number;
+  total_bytes: number;
+  speed_bps: number;
+  current_file: string;
+  files_done: number;
+  total_files: number;
+  paused: boolean;
+};
 
-// Element selections
-const operationInfo = document.getElementById("operation-info") as HTMLDivElement;
-const percentComplete = document.getElementById("percent-complete") as HTMLDivElement;
-const progressBarFill = document.getElementById("progress-bar-fill") as HTMLDivElement;
-const speedDisplay = document.getElementById("speed-display") as HTMLDivElement;
-const currentFileDisplay = document.getElementById("current-file-display") as HTMLSpanElement;
-const timeRemainingDisplay = document.getElementById("time-remaining-display") as HTMLSpanElement;
-const itemsRemainingDisplay = document.getElementById("items-remaining-display") as HTMLSpanElement;
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
-const btnToggleDetails = document.getElementById("btn-toggle-details") as HTMLButtonElement;
-const detailsSection = document.getElementById("details-section") as HTMLDivElement;
-const toggleArrow = document.getElementById("toggle-arrow") as HTMLSpanElement;
-const toggleText = document.getElementById("toggle-text") as HTMLSpanElement;
+const views = {
+  home: byId("home-view"),
+  conflict: byId("conflict-view"),
+  progress: byId("progress-view"),
+  result: byId("result-view"),
+};
 
-const btnCancel = document.getElementById("btn-cancel") as HTMLButtonElement;
-const btnPause = document.getElementById("btn-pause") as HTMLButtonElement;
+function show(view: keyof typeof views) {
+  for (const [name, element] of Object.entries(views)) {
+    element.hidden = name !== view;
+  }
+}
+
+/** Sets the title bar too: Tauri does not copy the page title to the window. */
+let currentTitle = "";
+function setTitle(title: string) {
+  if (title === currentTitle) return;
+  currentTitle = title;
+  document.title = title;
+  getCurrentWindow().setTitle(title).catch(() => {});
+}
+
+/**
+ * Ends the app. In Tauri the page's own window.close() only tears down the web view and leaves
+ * an empty window behind. Destroy skips the close request, which the backend refuses while a
+ * copy is running; every caller runs once the copy has stopped.
+ */
+function closeWindow() {
+  getCurrentWindow().destroy().catch(() => window.close());
+}
+
+function baseName(path: string) {
+  return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+}
+
+/** "a", "a and b", "a, b and 3 more" */
+function listNames(names: string[]) {
+  if (names.length <= 2) return names.join(" and ");
+  return `${names.slice(0, 2).join(", ")} and ${(names.length - 2).toLocaleString()} more`;
+}
+
+function plural(count: number, one: string, many: string) {
+  return `${count.toLocaleString()} ${count === 1 ? one : many}`;
+}
+
+// ── Where the transfer started from, and how far it has got ──
+// Opened from the Start menu, the window starts on the home view and goes back to it;
+// opened by "Paste with HyperCopy", it closes instead.
+let openedFromHome = false;
+let phase: "idle" | "preparing" | "running" | "done" = "idle";
+let transferIsMove = false;
+
+function leave() {
+  phase = "idle";
+  if (openedFromHome) {
+    setTitle("HyperCopy");
+    show("home");
+  } else {
+    closeWindow();
+  }
+}
+
+// ── Progress view ──
+const operationInfo = byId<HTMLDivElement>("operation-info");
+const percentComplete = byId<HTMLDivElement>("percent-complete");
+const progressBarFill = byId<HTMLDivElement>("progress-bar-fill");
+const progressBar = document.querySelector(".progress-bar-container") as HTMLDivElement;
+const speedDisplay = byId<HTMLDivElement>("speed-display");
+const currentFileDisplay = byId<HTMLSpanElement>("current-file-display");
+const timeRemainingDisplay = byId<HTMLSpanElement>("time-remaining-display");
+const itemsRemainingDisplay = byId<HTMLSpanElement>("items-remaining-display");
+
+const btnToggleDetails = byId<HTMLButtonElement>("btn-toggle-details");
+const detailsSection = byId<HTMLDivElement>("details-section");
+const toggleArrow = byId<HTMLSpanElement>("toggle-arrow");
+const toggleText = byId<HTMLSpanElement>("toggle-text");
+
+const btnCancel = byId<HTMLButtonElement>("btn-cancel");
+const btnPause = byId<HTMLButtonElement>("btn-pause");
 
 let detailsCollapsed = false;
 
@@ -42,6 +122,11 @@ btnToggleDetails.addEventListener("click", () => {
 });
 
 btnCancel.addEventListener("click", async () => {
+  // Nothing has been copied yet while the destination is being checked.
+  if (phase === "preparing") {
+    leave();
+    return;
+  }
   try {
     await invoke("cancel_copy");
   } catch (err) {
@@ -66,7 +151,7 @@ btnPause.addEventListener("click", async () => {
   } catch (err) {
     console.error("Failed to toggle pause:", err);
   } finally {
-    btnPause.disabled = false;
+    btnPause.disabled = phase !== "running";
   }
 });
 
@@ -83,16 +168,16 @@ function formatSize(bytes: number) {
 function formatTime(seconds: number) {
   if (seconds === Infinity || isNaN(seconds)) return "Calculating...";
   if (seconds < 1) return "Less than a second";
-  
+
   const hrs = Math.floor(seconds / 3600);
   const mins = Math.floor((seconds % 3600) / 60);
   const secs = Math.floor(seconds % 60);
-  
+
   const parts = [];
   if (hrs > 0) parts.push(`${hrs} hour${hrs > 1 ? 's' : ''}`);
   if (mins > 0) parts.push(`${mins} minute${mins > 1 ? 's' : ''}`);
   if (secs > 0 || parts.length === 0) parts.push(`${secs} second${secs > 1 ? 's' : ''}`);
-  
+
   return parts.join(", ");
 }
 
@@ -101,17 +186,17 @@ function updateChart(speedBps: number) {
   if (speedHistory.length > maxHistoryLength) {
     speedHistory.shift();
   }
-  
+
   const maxSpeed = Math.max(...speedHistory, 1024 * 1024); // scale to at least 1MB/s
   const width = 430; // match CSS container width roughly
   const height = 100;
-  
+
   const points = speedHistory.map((val, idx) => {
     const x = (idx / (maxHistoryLength - 1)) * width;
     const y = height - (val / maxSpeed) * 80; // keep some padding at top
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
-  
+
   if (points.length > 0) {
     const linePath = "M " + points.join(" L ");
     const fillPath = `${linePath} L ${(points.length - 1) * (width / (maxHistoryLength - 1))},${height} L 0,${height} Z`;
@@ -119,129 +204,298 @@ function updateChart(speedBps: number) {
   }
 }
 
-// Listen for progress updates
-listen("copy-progress", (event: any) => {
+function setPercent(percent: number) {
+  percentComplete.innerText = percent.toFixed(0) + "% complete";
+  progressBarFill.style.width = percent + "%";
+  progressBar.setAttribute("aria-valuenow", String(Math.round(percent)));
+}
+
+function showProgress(sources: string[], destination: string, isMove: boolean) {
+  const what = sources.length === 1 ? baseName(sources[0]) : plural(sources.length, "item", "items");
+  operationInfo.innerText = `${isMove ? "Moving" : "Copying"} ${what} to ${baseName(destination)}`;
+  setPercent(0);
+  speedHistory.length = 0;
+  document.getElementById("speed-path")?.setAttribute("d", "");
+  speedDisplay.innerText = "Speed: 0 B/s";
+  currentFileDisplay.innerText = "Checking the destination...";
+  timeRemainingDisplay.innerText = "Calculating...";
+  itemsRemainingDisplay.innerText = "Calculating...";
+  updatePauseButton(false);
+  btnPause.disabled = true;
+  document.body.classList.remove("is-complete");
+  setTitle("0% complete");
+  show("progress");
+}
+
+listen<Progress>("copy-progress", (event) => {
+  if (phase !== "running") return;
   const p = event.payload;
   updatePauseButton(Boolean(p.paused));
-  
-  // Title / Percent
-  const percentText = p.percent.toFixed(0) + "% complete";
-  percentComplete.innerText = percentText;
-  document.title = percentText;
-  progressBarFill.style.width = p.percent + "%";
-  document.querySelector(".progress-bar-container")?.setAttribute("aria-valuenow", String(Math.round(p.percent)));
-  
+
+  setPercent(p.percent);
+  setTitle(p.percent.toFixed(0) + "% complete");
+
   // Speed & Graph
   speedDisplay.innerText = "Speed: " + formatSize(p.speed_bps) + "/s";
   updateChart(p.speed_bps);
-  
+
   // Current file
   currentFileDisplay.innerText = p.current_file || "Scanning...";
-  
+
   // Time remaining
   const remainingBytes = p.total_bytes - p.bytes_done;
   const timeSecs = p.speed_bps > 0 ? remainingBytes / p.speed_bps : Infinity;
   timeRemainingDisplay.innerText = formatTime(timeSecs);
-  
+
   // Items remaining
   const remainingFiles = p.total_files - p.files_done;
   itemsRemainingDisplay.innerText = `${remainingFiles.toLocaleString()} (${formatSize(remainingBytes)})`;
 });
 
-listen("copy-finished", (event: any) => {
-  const skipped = Number(event.payload ?? 0);
+listen<TransferSummary>("copy-done", (event) => {
+  phase = "done";
+  btnPause.disabled = true;
+  const { skipped, failures, cancelled } = event.payload;
+  if (cancelled) {
+    closeWindow();
+    return;
+  }
+
+  const skippedText = skipped > 0 ? `${plural(skipped, "existing file was", "existing files were")} skipped.` : "";
+  if (failures.length > 0) {
+    const done = `Everything else was ${transferIsMove ? "moved" : "copied"}.`;
+    showResult(`Finished with ${plural(failures.length, "error", "errors")}`, `${done} ${skippedText}`, failures);
+    return;
+  }
+
   operationInfo.innerText = skipped > 0
-    ? `Transfer complete · ${skipped.toLocaleString()} existing item${skipped === 1 ? "" : "s"} skipped`
+    ? `Transfer complete · ${plural(skipped, "existing file", "existing files")} skipped`
     : "Transfer complete";
-  percentComplete.innerText = "100% complete";
-  progressBarFill.style.width = "100%";
-  document.querySelector(".progress-bar-container")?.setAttribute("aria-valuenow", "100");
+  setPercent(100);
+  setTitle("Transfer complete");
   document.body.classList.add("is-complete");
-  setTimeout(() => {
-    window.close();
-  }, 800);
+  setTimeout(() => closeWindow(), skipped > 0 ? 1600 : 800);
 });
 
-listen("copy-error", (event: any) => {
-  const errorText = String(event.payload);
-  if (errorText.toLowerCase().includes("cancelled") || errorText.toLowerCase().includes("cancel")) {
-    window.close();
-  } else {
-    alert("Error during copy: " + errorText);
-    window.close();
+// ── Result view: a transfer that could not start, or finished with errors ──
+const resultList = byId<HTMLUListElement>("result-list");
+const btnResultBack = byId<HTMLButtonElement>("btn-result-back");
+const maxFailuresShown = 200;
+
+function showResult(title: string, text: string, failures: Failure[] = []) {
+  byId("result-title").textContent = title;
+  byId("result-text").textContent = text;
+  const items = failures.slice(0, maxFailuresShown).map((failure) => {
+    const item = document.createElement("li");
+    const path = document.createElement("span");
+    path.className = "result-path";
+    path.textContent = failure.path;
+    path.title = failure.path;
+    const error = document.createElement("span");
+    error.className = "result-error";
+    error.textContent = failure.error;
+    item.append(path, error);
+    return item;
+  });
+  if (failures.length > maxFailuresShown) {
+    const more = document.createElement("li");
+    more.textContent = `…and ${(failures.length - maxFailuresShown).toLocaleString()} more`;
+    items.push(more);
+  }
+  resultList.replaceChildren(...items);
+  resultList.hidden = failures.length === 0;
+  btnResultBack.hidden = !openedFromHome;
+  setTitle(title);
+  show("result");
+}
+
+btnResultBack.addEventListener("click", leave);
+byId("btn-result-close").addEventListener("click", () => closeWindow());
+
+// ── Conflict prompt ──
+let answerConflict: ((choice: Overwrite | null) => void) | null = null;
+
+/** "report.pdf" -> "report (2).pdf", as Keep both names the copy. */
+function numberedName(name: string) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? `${name.slice(0, dot)} (2)${name.slice(dot)}` : `${name} (2)`;
+}
+
+function askConflict(preview: PastePreview, destination: string): Promise<Overwrite | null> {
+  const count = preview.conflicts;
+  byId("conflict-title").textContent =
+    `${plural(count, "file already exists", "files already exist")} in “${baseName(destination)}”`;
+  const more = count - preview.examples.length;
+  byId("conflict-examples").textContent =
+    preview.examples.join(", ") + (more > 0 ? ` and ${more.toLocaleString()} more` : "");
+  // Non-breaking spaces keep the example name on one line.
+  byId("keep-both-desc").textContent = preview.examples.length > 0
+    ? `New copies get a number, like “${numberedName(baseName(preview.examples[0])).replace(/ /g, " ")}”`
+    : "New copies get a number";
+  setTitle("Replace or skip files");
+  show("conflict");
+  return new Promise((resolve) => {
+    answerConflict = resolve;
+  });
+}
+
+function answer(choice: Overwrite | null) {
+  const resolve = answerConflict;
+  answerConflict = null;
+  resolve?.(choice);
+}
+
+for (const button of document.querySelectorAll<HTMLButtonElement>(".choice")) {
+  button.addEventListener("click", () => answer(button.dataset.overwrite as Overwrite));
+}
+byId("btn-conflict-cancel").addEventListener("click", () => answer(null));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !views.conflict.hidden) answer(null);
+});
+
+// ── A transfer: check the destination, ask about conflicts, then start ──
+let attempt = 0;
+
+async function startTransfer(sources: string[], destination: string, isMove: boolean) {
+  const thisAttempt = ++attempt;
+  // False once this attempt was cancelled while the destination was being checked.
+  const stillWanted = () => thisAttempt === attempt && phase === "preparing";
+  phase = "preparing";
+  transferIsMove = isMove;
+  showProgress(sources, destination, isMove);
+
+  let preview: PastePreview;
+  try {
+    preview = await invoke<PastePreview>("check_paste", { sources, destination, isMove });
+  } catch (err) {
+    if (stillWanted()) showResult("Can't start", String(err));
+    return;
+  }
+  if (!stillWanted()) return;
+
+  if (preview.items === 0) {
+    showResult("Nothing to move", "These items are already in this folder.");
+    return;
+  }
+
+  let overwrite: Overwrite = "newer";
+  if (preview.conflicts > 0) {
+    const choice = await askConflict(preview, destination);
+    if (!choice) {
+      leave();
+      return;
+    }
+    overwrite = choice;
+    showProgress(sources, destination, isMove);
+  }
+
+  try {
+    phase = "running";
+    btnPause.disabled = false;
+    await invoke("start_paste", { sources, destination, isMove, overwrite });
+  } catch (err) {
+    phase = "idle";
+    showResult("Can't start", String(err));
+  }
+}
+
+// ── Home view ──
+const home = {
+  sources: [] as string[],
+  /** Taken from the clipboard (and refreshed from it) rather than picked in a dialog. */
+  fromClipboard: false,
+  clipboardIsMove: false,
+  destination: "",
+};
+const btnStart = byId<HTMLButtonElement>("btn-start");
+const operationInputs = document.querySelectorAll<HTMLInputElement>('input[name="operation"]');
+
+function homeIsMove() {
+  return (document.querySelector('input[name="operation"]:checked') as HTMLInputElement).value === "move";
+}
+
+function setHomeOperation(isMove: boolean) {
+  for (const input of operationInputs) input.checked = (input.value === "move") === isMove;
+}
+
+function folderOf(path: string) {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const cut = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  return cut > 0 ? trimmed.slice(0, cut + (trimmed[cut - 1] === ":" ? 1 : 0)) : trimmed;
+}
+
+function renderHome() {
+  const count = home.sources.length;
+  byId("source-names").textContent = count > 0 ? listNames(home.sources.map(baseName)) : "Nothing selected";
+  byId("source-note").textContent =
+    count === 0 ? "Choose files or folders, or copy them in Explorer first."
+    : home.fromClipboard ? `On the clipboard: ${plural(count, "item", "items")} ${home.clipboardIsMove ? "cut" : "copied"} in Explorer`
+    : `In ${folderOf(home.sources[0])}`;
+  byId("dest-name").textContent = home.destination ? baseName(home.destination) : "No folder chosen";
+  byId("dest-note").textContent = home.destination;
+  const isMove = homeIsMove();
+  btnStart.textContent = isMove ? "Move" : "Copy";
+  btnStart.disabled = count === 0 || !home.destination;
+}
+
+function useClipboard(clipboard: ClipboardFiles | null) {
+  home.fromClipboard = clipboard !== null;
+  home.sources = clipboard?.sources ?? [];
+  home.clipboardIsMove = clipboard?.is_move ?? false;
+  if (clipboard) setHomeOperation(clipboard.is_move);
+  renderHome();
+}
+
+function usePicked(picked: string | string[] | null) {
+  if (!picked || picked.length === 0) return;
+  home.sources = Array.isArray(picked) ? picked : [picked];
+  home.fromClipboard = false;
+  renderHome();
+}
+
+byId("btn-pick-files").addEventListener("click", async () => {
+  usePicked(await open({ multiple: true, directory: false, title: "Choose files" }));
+});
+byId("btn-pick-folders").addEventListener("click", async () => {
+  usePicked(await open({ multiple: true, directory: true, title: "Choose folders" }));
+});
+byId("btn-pick-dest").addEventListener("click", async () => {
+  const picked = await open({
+    multiple: false,
+    directory: true,
+    title: homeIsMove() ? "Choose where to move to" : "Choose where to copy to",
+  });
+  if (typeof picked === "string") {
+    home.destination = picked;
+    renderHome();
   }
 });
+for (const input of operationInputs) input.addEventListener("change", renderHome);
+btnStart.addEventListener("click", () => startTransfer(home.sources, home.destination, homeIsMove()));
 
-// Setup copy details on load
+// Files copied in Explorer while the window was in the background show up on return.
+window.addEventListener("focus", async () => {
+  if (views.home.hidden || (home.sources.length > 0 && !home.fromClipboard)) return;
+  useClipboard(await invoke<ClipboardFiles | null>("read_clipboard"));
+});
+
+// ── Start ──
 async function init() {
   try {
-    const initialSrc = await invoke("get_initial_source") as string | null;
-    const initialDest = await invoke("get_initial_dest") as string | null;
-    const isMove = await invoke("get_initial_move") as boolean;
-    const autoStart = await invoke("get_auto_start") as boolean;
-    
-    if (autoStart && initialSrc && initialDest) {
-      sourcePath = initialSrc;
-      destPath = initialDest;
-      
-      const srcName = sourcePath.split(/[\\/]/).pop() || sourcePath;
-      const destName = destPath.split(/[\\/]/).pop() || destPath;
-      operationInfo.innerText = `${isMove ? 'Moving' : 'Copying'} items from ${srcName} to ${destName}`;
-      
-      const clipboardSources = await invoke("get_clipboard_sources") as string[] | null;
-      
-      if (clipboardSources && clipboardSources.length > 0) {
-        await invoke("start_clipboard_copy", {
-          sources: clipboardSources,
-          destination: destPath,
-          isMove: isMove
-        });
-      } else {
-        await invoke("start_copy", {
-          source: sourcePath,
-          destination: destPath,
-          options: {
-            verify: false,
-            move_files: isMove,
-            overwrite: false
-          }
-        });
-      }
-    } else {
-      const clipboardFiles = await invoke("get_clipboard_files_check") as [string[], string] | null;
-      if (clipboardFiles && clipboardFiles[0].length > 0) {
-        const selectedDest = await open({
-          multiple: false,
-          directory: true,
-          title: "Select Destination Folder to Paste"
-        });
-        
-        if (selectedDest && typeof selectedDest === 'string') {
-          sourcePath = clipboardFiles[0][0];
-          destPath = selectedDest;
-          const isClipboardMove = clipboardFiles[1] === "move";
-          
-          const srcName = sourcePath.split(/[\\/]/).pop() || sourcePath;
-          const destName = destPath.split(/[\\/]/).pop() || destPath;
-          operationInfo.innerText = `${isClipboardMove ? 'Moving' : 'Copying'} items from ${srcName} to ${destName}`;
-          
-          await invoke("start_clipboard_copy", {
-            sources: clipboardFiles[0],
-            destination: destPath,
-            isMove: isClipboardMove
-          });
-        } else {
-          window.close();
-        }
-      } else {
-        alert("To paste with HyperCopy, first copy files or folders in Windows Explorer.");
-        window.close();
-      }
+    const launch = await invoke<Launch>("get_launch");
+    if (launch.paste_destination && launch.clipboard) {
+      await startTransfer(launch.clipboard.sources, launch.paste_destination, launch.clipboard.is_move);
+      return;
     }
+    // Opened from the Start menu, or Paste with HyperCopy with nothing on the clipboard.
+    openedFromHome = true;
+    home.destination = launch.paste_destination ?? "";
+    useClipboard(launch.clipboard ?? await invoke<ClipboardFiles | null>("read_clipboard"));
+    setTitle("HyperCopy");
+    show("home");
   } catch (err) {
     console.error("Error initializing:", err);
-    alert("Initialization Error: " + err);
-    window.close();
+    showResult("Something went wrong", String(err));
   }
 }
 

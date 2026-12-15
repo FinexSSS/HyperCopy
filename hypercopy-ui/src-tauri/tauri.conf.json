@@ -14,7 +14,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "0% complete",
+        "title": "HyperCopy",
         "width": 480,
         "height": 330,
         "maximizable": false

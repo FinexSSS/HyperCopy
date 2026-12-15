@@ -6,11 +6,83 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="HyperCopy - The ultimate high-performance Windows file copy engine. Developed by Shahariar Akram." />
     <meta name="author" content="Shahariar Akram" />
-    <title>0% complete</title>
+    <title>HyperCopy</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
-    <main class="copy-dialog">
+    <!-- Start screen: HyperCopy opened from the Start menu rather than from Explorer -->
+    <main class="view home-view" id="home-view" hidden>
+      <header>
+        <h1 class="home-title">HyperCopy</h1>
+        <p class="muted">Choose what to copy and where it goes.</p>
+      </header>
+
+      <section class="field" aria-labelledby="from-label">
+        <div class="field-head">
+          <span class="field-label" id="from-label">From</span>
+          <span class="field-actions">
+            <button type="button" class="link-btn" id="btn-pick-files">Files…</button>
+            <button type="button" class="link-btn" id="btn-pick-folders">Folders…</button>
+          </span>
+        </div>
+        <div class="field-box">
+          <div class="field-value" id="source-names">Nothing selected</div>
+          <div class="field-note" id="source-note"></div>
+        </div>
+      </section>
+
+      <section class="field" aria-labelledby="to-label">
+        <div class="field-head">
+          <span class="field-label" id="to-label">To</span>
+          <span class="field-actions">
+            <button type="button" class="link-btn" id="btn-pick-dest">Browse…</button>
+          </span>
+        </div>
+        <div class="field-box">
+          <div class="field-value" id="dest-name">No folder chosen</div>
+          <div class="field-note" id="dest-note"></div>
+        </div>
+      </section>
+
+      <div class="home-actions">
+        <div class="segmented" role="radiogroup" aria-label="Operation">
+          <label><input type="radio" name="operation" value="copy" checked /> Copy</label>
+          <label><input type="radio" name="operation" value="move" /> Move</label>
+        </div>
+        <button type="button" class="primary-btn" id="btn-start" disabled>Copy</button>
+      </div>
+      <p class="hint">Tip: copy files in Explorer, then right-click a folder and choose <b>Paste with HyperCopy</b>.</p>
+    </main>
+
+    <!-- Some files already exist at the destination -->
+    <main class="view conflict-view" id="conflict-view" hidden>
+      <h2 class="view-title" id="conflict-title">Some files already exist</h2>
+      <p class="muted single-line" id="conflict-examples"></p>
+      <div class="choices" role="group" aria-labelledby="conflict-title">
+        <button type="button" class="choice" data-overwrite="replace">
+          <span class="choice-title">Replace</span>
+          <span class="choice-desc">Overwrite the files in the destination</span>
+        </button>
+        <button type="button" class="choice" data-overwrite="keep-both">
+          <span class="choice-title">Keep both</span>
+          <span class="choice-desc" id="keep-both-desc">New copies get a number</span>
+        </button>
+        <button type="button" class="choice" data-overwrite="newer">
+          <span class="choice-title">Replace older files</span>
+          <span class="choice-desc">Only overwrite files older than the ones being pasted</span>
+        </button>
+        <button type="button" class="choice" data-overwrite="skip">
+          <span class="choice-title">Skip</span>
+          <span class="choice-desc">Leave the existing files as they are</span>
+        </button>
+      </div>
+      <div class="row-end">
+        <button type="button" class="secondary-btn" id="btn-conflict-cancel">Cancel</button>
+      </div>
+    </main>
+
+    <!-- Progress -->
+    <main class="copy-dialog view" id="progress-view" hidden>
       <!-- Top info -->
       <div class="header-section">
         <div class="operation-info" id="operation-info">Copying files...</div>
@@ -18,7 +90,7 @@
           <button id="btn-pause" class="icon-btn" title="Pause" aria-label="Pause copy">
             <svg width="12" height="12" viewBox="0 0 24 24"><path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
           </button>
-          <button id="btn-cancel" class="icon-btn" title="Cancel">
+          <button id="btn-cancel" class="icon-btn" title="Cancel" aria-label="Cancel">
             <svg width="12" height="12" viewBox="0 0 24 24"><path fill="currentColor" d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
           </button>
         </div>
@@ -40,7 +112,7 @@
           <line x1="0" y1="40" x2="100%" y2="40" stroke="#2a2a2a" stroke-width="1" />
           <line x1="0" y1="60" x2="100%" y2="60" stroke="#2a2a2a" stroke-width="1" />
           <line x1="0" y1="80" x2="100%" y2="80" stroke="#2a2a2a" stroke-width="1" />
-          
+
           <!-- Speed Line Path -->
           <path id="speed-path" d="" fill="rgba(0, 150, 255, 0.1)" stroke="#0096ff" stroke-width="1.5" />
         </svg>
@@ -68,10 +140,21 @@
         <button id="btn-toggle-details" class="details-toggle-btn">
           <span id="toggle-arrow">▲</span> <span id="toggle-text">Fewer details</span>
         </button>
-        
+
         <span class="developer-signature">
           by <a href="https://www.facebook.com/shahariar.akram.7" target="_blank" rel="noopener noreferrer">Shahariar Akram</a>
         </span>
+      </div>
+    </main>
+
+    <!-- A transfer that could not start, or finished with errors -->
+    <main class="view result-view" id="result-view" hidden>
+      <h2 class="view-title" id="result-title"></h2>
+      <p class="muted" id="result-text"></p>
+      <ul class="result-list" id="result-list"></ul>
+      <div class="row-end">
+        <button type="button" class="secondary-btn" id="btn-result-back" hidden>Back</button>
+        <button type="button" class="primary-btn" id="btn-result-close">Close</button>
       </div>
     </main>
   </body>
