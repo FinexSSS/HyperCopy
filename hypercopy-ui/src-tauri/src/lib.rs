@@ -48,6 +48,7 @@ struct tagMSG {
 extern "system" {
     fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
     fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
     fn GetClipboardData(uformat: u32) -> *mut std::ffi::c_void;
     fn RegisterClipboardFormatW(lpszformat: *const u16) -> u32;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
@@ -204,6 +205,15 @@ unsafe extern "system" fn wnd_proc(
 
 fn run_daemon() {
     log_debug("Daemon run_daemon started.");
+    // One watcher per user session: the installer, register.bat and sign-in can each start
+    // one. The mutex lives as long as this process.
+    let name: Vec<u16> = "Local\\HyperCopyClipboardWatcher\0".encode_utf16().collect();
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        log_debug("Another clipboard watcher is running; exiting.");
+        return;
+    }
     let has_files = unsafe { IsClipboardFormatAvailable(15) != 0 };
     log_debug(&format!("Initial Has Files check: {}", has_files));
     WAS_REGISTERED.store(has_files, Ordering::SeqCst);
@@ -292,6 +302,11 @@ extern "system" {
     fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
     fn GetLastError() -> u32;
     fn GetModuleHandleW(lpModuleName: *const u16) -> *mut std::ffi::c_void;
+    fn CreateMutexW(
+        lpMutexAttributes: *mut std::ffi::c_void,
+        bInitialOwner: i32,
+        lpName: *const u16,
+    ) -> *mut std::ffi::c_void;
 }
 
 /// Files and folders copied or cut in Explorer.
@@ -436,6 +451,20 @@ struct TransferSummary {
     skipped: usize,
     failures: Vec<Failure>,
     cancelled: bool,
+}
+
+/// After a move the clipboard still lists the files at their old places, so pasting again
+/// would fail. Explorer empties the clipboard after a cut and paste, which also takes
+/// "Paste with HyperCopy" off the menu; do the same, but only while the clipboard still
+/// holds exactly what was moved.
+fn clear_moved_from_clipboard(moved: &[String]) {
+    let still_listed = get_files_from_clipboard().is_some_and(|clipboard| clipboard.sources == moved);
+    if still_listed && unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+        unsafe {
+            EmptyClipboard();
+            CloseClipboard();
+        }
+    }
 }
 
 fn to_paths(sources: &[String]) -> Vec<PathBuf> {
@@ -621,6 +650,10 @@ fn start_paste(
 
     std::thread::spawn(move || {
         let summary = run_jobs(&jobs, &stats, &cancel);
+        // Skipped or failed items are still where the clipboard says.
+        if is_move && !summary.cancelled && summary.skipped == 0 && summary.failures.is_empty() {
+            clear_moved_from_clipboard(&sources);
+        }
         if let Some(state) = app.try_state::<AppState>() {
             *state.active_job.lock().unwrap() = None;
         }

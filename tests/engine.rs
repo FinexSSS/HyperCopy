@@ -306,3 +306,110 @@ fn cancel_leaves_no_partial_large_file() {
     assert!(result.is_err(), "a cancelled job should report an error");
     assert!(!dst.join("big.iso").exists(), "the partial file should be removed");
 }
+
+/// File attributes, such as 0x1 read-only and 0x2 hidden.
+fn attributes(path: &Path) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    fs::symlink_metadata(path).unwrap().file_attributes()
+}
+
+fn set_attributes(path: &Path, flags: &str) {
+    assert!(std::process::Command::new("attrib").arg(flags).arg(path).status().unwrap().success());
+}
+
+/// A path's alternate data stream, such as `file.exe:Zone.Identifier`.
+fn stream(path: &Path, name: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(format!(":{name}"));
+    PathBuf::from(path)
+}
+
+#[test]
+fn copies_keep_attributes_and_the_downloaded_from_internet_mark() {
+    let scratch = Scratch::new("attributes");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("small-ro.txt"), 1000, 1);
+    write_file(&src.join("medium-hidden.bin"), 300_000, 2);
+    write_file(&src.join(".git/config"), 100, 3);
+    write_file(&src.join("downloads/setup.exe"), 5000, 4);
+    write_file(&src.join("downloads/archive.zip"), 300_000, 5);
+    set_attributes(&src.join("small-ro.txt"), "+R");
+    set_attributes(&src.join("medium-hidden.bin"), "+H");
+    set_attributes(&src.join(".git"), "+H");
+    let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    for file in ["downloads/setup.exe", "downloads/archive.zip"] {
+        fs::write(stream(&src.join(file), "Zone.Identifier"), mark).unwrap();
+    }
+
+    let results = run(&job(&src, &dst, CopyOptions::default())).unwrap();
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)), "{results:#?}");
+
+    assert_ne!(attributes(&dst.join("small-ro.txt")) & 0x1, 0, "read-only kept");
+    assert_ne!(attributes(&dst.join("medium-hidden.bin")) & 0x2, 0, "hidden file kept hidden");
+    assert_ne!(attributes(&dst.join(".git")) & 0x2, 0, "hidden folder kept hidden");
+    for file in ["downloads/setup.exe", "downloads/archive.zip"] {
+        assert_eq!(fs::read(stream(&dst.join(file), "Zone.Identifier")).unwrap(), mark, "{file}");
+        // Writing the stream must not leave the copy with a new modified time.
+        let modified = |root: &Path| fs::metadata(root.join(file)).unwrap().modified().unwrap();
+        assert_eq!(modified(&src), modified(&dst), "{file}");
+    }
+    for root in [&src, &dst] {
+        set_attributes(&root.join("small-ro.txt"), "-R");
+    }
+}
+
+#[test]
+fn replace_overwrites_a_read_only_file() {
+    let scratch = Scratch::new("replace-ro");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("a.txt"), 500, 1);
+    write_file(&src.join("b.bin"), 300_000, 2);
+    for file in ["a.txt", "b.bin"] {
+        write_file(&dst.join(file), 10, 9);
+        set_attributes(&dst.join(file), "+R");
+    }
+
+    let options = CopyOptions { overwrite: OverwriteMode::Always, retry_count: 0, ..Default::default() };
+    let results = run(&job(&src, &dst, options)).unwrap();
+
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)), "{results:#?}");
+    assert_same_tree(&src, &dst);
+}
+
+/// Makes `link` a directory junction to `target`; no administrator rights needed.
+fn junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new("cmd")
+        .raw_arg(format!("/c mklink /J \"{}\" \"{}\" >nul", link.display(), target.display()))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn a_junction_becomes_an_empty_folder_and_is_never_followed() {
+    let scratch = Scratch::new("junction");
+    let (src, outside) = (scratch.0.join("src"), scratch.0.join("outside"));
+    write_file(&src.join("real/r.txt"), 100, 1);
+    write_file(&outside.join("inside.txt"), 100, 2);
+    junction(&src.join("link"), &outside);
+
+    // A copy makes an empty folder where the junction was, as Explorer does.
+    let dst = scratch.0.join("dst");
+    let results = run(&job(&src, &dst, CopyOptions::default())).unwrap();
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)), "{results:#?}");
+    assert!(dst.join("real/r.txt").exists());
+    assert!(dst.join("link").is_dir());
+    assert_eq!(attributes(&dst.join("link")) & 0x400, 0, "a plain folder, not a link");
+    assert_eq!(fs::read_dir(dst.join("link")).unwrap().count(), 0);
+
+    // A move through copy and delete (into an existing folder) removes the junction, never
+    // the files it points to.
+    let merged = scratch.0.join("merged");
+    fs::create_dir_all(&merged).unwrap();
+    let options = CopyOptions { move_files: true, ..Default::default() };
+    let results = run(&job(&src, &merged, options)).unwrap();
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)), "{results:#?}");
+    assert!(!src.exists(), "the moved folder is gone");
+    assert!(outside.join("inside.txt").exists(), "the junction's target is untouched");
+}
