@@ -6,6 +6,8 @@ command-line version with a terminal dashboard is included.
 
 Copy or cut files in Explorer as usual, then right-click the destination folder and choose
 **Paste with HyperCopy**. Explorer's normal **Paste** is still there whenever you want it.
+Opened from the Start menu instead, HyperCopy shows a small window to choose what to copy or move
+and where it goes; anything already copied in Explorer is filled in.
 
 ## Why it is fast
 
@@ -30,8 +32,15 @@ always use buffered I/O.
 
 ## Safe by default
 
-- **Never replaces a newer file.** Existing files are replaced only when the source is newer
-  (`--overwrite if-newer`); `always`, `never` and `if-different` (compare size, then content hash) are available too.
+- **Asks before replacing.** When pasted files already exist, HyperCopy asks whether to replace
+  them, keep both (the new copy gets a number, like `report (2).pdf`), replace only older files,
+  or skip them. The command line never replaces a newer file by default (`--overwrite if-newer`);
+  `always`, `never`, `if-different` (compare size, then content hash) and `keep-both` are
+  available too.
+- **Pastes like Explorer.** Pasting into the folder an item is already in makes `name - Copy`;
+  pasting a folder into itself is refused.
+- **Instant moves within a drive.** Moving to a new place on the same drive is a rename, as in
+  Explorer, so it takes no time and needs no free space.
 - **Keeps file dates.** Copies keep the source's modified and created times, as Explorer does.
 - **No half-copied files.** If a copy is cancelled or fails, the partial destination file is deleted,
   so it can't later pass for a finished copy.
@@ -59,9 +68,9 @@ email attachments) are not supported, since they are not real file paths.
 
 Download from [Releases](../../releases):
 
-- **`HyperCopy_0.1.0_x64-setup.exe`**: installs for the current user and sets up the Explorer
+- **`HyperCopy_0.2.0_x64-setup.exe`**: installs for the current user and sets up the Explorer
   integration.
-- **`HyperCopy_0.1.0_x64_portable.zip`**: unzip anywhere and run `register.bat` to add the
+- **`HyperCopy_0.2.0_x64_portable.zip`**: unzip anywhere and run `register.bat` to add the
   Explorer integration; `unregister.bat` removes it.
 
 Requires Windows 10 or 11 with the WebView2 runtime (built into Windows 11; the installer downloads
@@ -74,7 +83,7 @@ hypercopy-cli <SOURCE> <DEST> [options]
 
   -v, --verify            Verify copied files with xxHash3
   -m, --move              Delete each source after its copy succeeds
-      --overwrite <MODE>  always | never | if-newer (default) | if-different
+      --overwrite <MODE>  always | never | if-newer (default) | if-different | keep-both
       --dry-run           Show what would be copied, change nothing
       --retry <N>         Retry rounds for failed files (default 3)
   -t, --threads <N>       Threads for small-file batches
@@ -110,12 +119,14 @@ src/
     buffers.rs      sector-aligned buffer pool
     strategy.rs     per-file strategy selection
     verify.rs       xxHash3 verification
+  paste.rs          Explorer-style paste: one job per item, "name - Copy", conflict lookup
   scanner.rs        folder scan and drive detection
   tui.rs            terminal dashboard
   main.rs, cli.rs   command-line tool
 tests/engine.rs     end-to-end tests on real files
+tests/paste.rs      paste rules on real files
 hypercopy-ui/
-  src/              progress window (TypeScript, HTML, CSS)
+  src/              start screen, conflict prompt and progress window (TypeScript, HTML, CSS)
   src-tauri/        Tauri app: clipboard watcher, paste handling, registry, installer hooks
 installers/         register.bat / unregister.bat for the portable version
 ```
@@ -134,11 +145,12 @@ npm run tauri build                     # app + installer -> target/release/bund
 ```
 
 The tests copy real files in a temporary folder and check every strategy, verification, the skip
-rules, moves, dry runs, retrying a locked file and cancelling a large copy mid-way.
+and keep-both rules, moves (renames and copy-then-delete), dry runs, retrying a locked file,
+cancelling a large copy mid-way, and pasting: same-name files, the same folder, and a folder into
+itself.
 
 ## Roadmap
 
-- A conflict prompt with Replace, Skip and Compare choices
 - Detect HDD vs SSD vs NVMe instead of treating every fixed drive as an SSD, then tune thresholds
   per drive type
 - Settings for verification, concurrency and transfer presets
