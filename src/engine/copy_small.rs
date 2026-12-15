@@ -94,11 +94,12 @@ fn copy_single_small(
     // Read the file into our pre-allocated reusable buffer
     let read_result = std::fs::File::open(&entry.source_path).and_then(|mut f| {
         use std::io::Read;
-        f.read_to_end(buffer)
+        f.read_to_end(buffer)?;
+        Ok(f)
     });
 
     match read_result {
-        Ok(_) => {
+        Ok(source) => {
             // Compute hash if verification is enabled
             let source_hash = if options.verify {
                 Some(xxhash_rust::xxh3::xxh3_64(buffer))
@@ -106,16 +107,14 @@ fn copy_single_small(
                 None
             };
 
-            // Write the file from our buffer and stamp the source's times on the
-            // same handle, so small files cost no extra open.
+            // Write the file from our buffer and stamp the source's times and attributes
+            // on the same handle, so small files cost no extra open.
             let write = |buffer: &[u8]| {
-                std::fs::File::create(dest_path).and_then(|mut f| {
+                super::create_destination(dest_path).and_then(|mut f| {
                     use std::io::Write;
                     f.write_all(buffer)?;
-                    // Best effort: the data is already written.
-                    if let Some(times) = super::source_times(entry) {
-                        let _ = f.set_times(times);
-                    }
+                    super::copy_streams(&source, &entry.source_path, dest_path);
+                    super::finish_copy(&f, entry);
                     Ok(())
                 })
             };

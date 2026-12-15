@@ -47,7 +47,30 @@ pub fn execute_job(
 
     // ── Step 1: Scan source ──
     tracing::info!("Scanning source: {:?}", job.source);
-    let entries = scanner::scan(&job.source, job.options.recursive)?;
+    let scanner::Scan { entries, unreadable } = scanner::scan_all(&job.source, job.options.recursive)?;
+    // What could not be read is reported as failed; everything else is still copied. A move
+    // by rename below takes it along with its folder, so it is counted only after that.
+    let unreadable_results: Vec<CopyResult> = unreadable
+        .into_iter()
+        .map(|item| {
+            CopyResult {
+                entry: FileEntry {
+                    source_path: item.source_path,
+                    relative_path: item.relative_path,
+                    size: 0,
+                    attributes: 0,
+                    created: None,
+                    modified: None,
+                    is_directory: true,
+                },
+                status: CopyStatus::Failed(item.error),
+                duration_ms: 0,
+                bytes_transferred: 0,
+                source_hash: None,
+                dest_hash: None,
+            }
+        })
+        .collect();
 
     let scanned_files = entries.iter().filter(|e| !e.is_directory).count() as u64;
     let scanned_bytes: u64 = entries.iter().map(|e| e.size).sum();
@@ -88,6 +111,8 @@ pub fn execute_job(
         info.source_drive = Some(src_drive.clone());
         info.dest_drive = Some(dst_drive.clone());
     }
+
+    stats.files_failed.fetch_add(unreadable_results.len() as u64, Ordering::Relaxed);
 
     // ── Step 3: Separate directories from files and decide what to copy ──
     let (dirs, files): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.is_directory);
@@ -144,6 +169,7 @@ pub fn execute_job(
     // ── Dry run: report the plan and touch nothing ──
     if job.options.dry_run {
         let mut results = skipped_results;
+        results.extend(unreadable_results);
         results.extend(files_to_copy.into_iter().map(|entry| CopyResult {
             entry,
             status: CopyStatus::Planned,
@@ -163,6 +189,7 @@ pub fn execute_job(
         let dest_dir = job.destination.join(&dir.relative_path);
         if !dest_dir.exists() {
             std::fs::create_dir_all(&dest_dir)?;
+            set_folder_attributes(&dest_dir, dir.attributes);
         }
     }
 
@@ -183,6 +210,7 @@ pub fn execute_job(
         .partition(|f| f.size < large_file_threshold);
 
     let mut results = skipped_results;
+    results.extend(unreadable_results);
 
     // ── Spawn background speed calculation thread ──
     let stats_clone = stats.clone();
@@ -355,15 +383,144 @@ pub fn execute_job(
     Ok(results)
 }
 
-/// The modified and created times to stamp on a copy so it matches its source,
-/// as Explorer does. IfNewer then compares like with like on the next run.
-fn source_times(entry: &FileEntry) -> Option<std::fs::FileTimes> {
-    use std::os::windows::fs::FileTimesExt;
-    let times = std::fs::FileTimes::new().set_modified(entry.modified?);
-    Some(match entry.created {
-        Some(created) => times.set_created(created),
-        None => times,
-    })
+/// Attributes a copy keeps from its source, as Explorer does: read-only, hidden, system, archive.
+const KEPT_ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | 0x20;
+
+/// Gives a finished copy its source's modified and created times and attributes, as Explorer
+/// does, in one call on the open destination handle. IfNewer then compares like with like on
+/// the next run. Best effort: the data is already copied.
+fn finish_copy(file: &std::fs::File, entry: &FileEntry) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FileBasicInfo, SetFileInformationByHandle, FILE_BASIC_INFO};
+
+    // Zero leaves a time or the attributes as they are.
+    let info = FILE_BASIC_INFO {
+        CreationTime: filetime(entry.created),
+        LastAccessTime: 0,
+        LastWriteTime: filetime(entry.modified),
+        ChangeTime: 0,
+        FileAttributes: entry.attributes & KEPT_ATTRIBUTES,
+    };
+    unsafe {
+        let _ = SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&info as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        );
+    }
+}
+
+/// A time as a Windows FILETIME: 100-nanosecond intervals since 1601. Zero when unknown.
+fn filetime(time: Option<std::time::SystemTime>) -> i64 {
+    const UNIX_EPOCH_AS_FILETIME: i128 = 116_444_736_000_000_000;
+    let intervals = |d: std::time::Duration| d.as_secs() as i128 * 10_000_000 + (d.subsec_nanos() / 100) as i128;
+    let Some(time) = time else { return 0 };
+    let filetime = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH_AS_FILETIME + intervals(after),
+        Err(before) => UNIX_EPOCH_AS_FILETIME - intervals(before.duration()),
+    };
+    i64::try_from(filetime).ok().filter(|&t| t > 0).unwrap_or(0)
+}
+
+/// Creates or truncates a destination file. A read-only file is made writable first: a
+/// destination is only written to when the user chose to replace it, and Explorer then
+/// replaces read-only files too.
+fn create_destination(path: &Path) -> std::io::Result<std::fs::File> {
+    let error = match std::fs::File::create(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => error,
+        result => return result,
+    };
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.permissions().readonly() => {
+            let mut permissions = metadata.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(path, permissions)?;
+            std::fs::File::create(path)
+        }
+        _ => Err(error),
+    }
+}
+
+/// Copies the source's alternate data streams. The one that matters is Zone.Identifier, the
+/// mark of a file downloaded from the internet that makes Windows warn before opening it:
+/// Explorer keeps it, so a copy must not quietly drop that warning. Best effort, since FAT32
+/// and exFAT drives have no streams. Call it before [`finish_copy`]: writing a stream would
+/// change the copy's modified time.
+fn copy_streams(source: &std::fs::File, source_path: &Path, dest_path: &Path) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FileStreamInfo, GetFileInformationByHandleEx, FILE_STREAM_INFO};
+
+    // The records are 8-byte aligned. 4 KB holds the main stream and several named ones;
+    // a file with more is asked again with room for many.
+    let mut buffer = vec![0u64; 512];
+    loop {
+        let listed = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(source.as_raw_handle()),
+                FileStreamInfo,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+            )
+        };
+        match listed {
+            Ok(()) => break,
+            // ERROR_MORE_DATA
+            Err(error) if error.code().0 as u32 == 0x8007_00EA && buffer.len() < 65_536 => {
+                buffer = vec![0u64; 65_536];
+            }
+            Err(_) => return,
+        }
+    }
+
+    let base = buffer.as_ptr().cast::<u8>();
+    let mut offset = 0usize;
+    loop {
+        // SAFETY: the system wrote whole records into `buffer`, chained by NextEntryOffset.
+        let (next, name) = unsafe {
+            let record = base.add(offset).cast::<FILE_STREAM_INFO>();
+            let name = std::ptr::addr_of!((*record).StreamName).cast::<u16>();
+            let len = (*record).StreamNameLength as usize / 2;
+            ((*record).NextEntryOffset as usize, String::from_utf16_lossy(std::slice::from_raw_parts(name, len)))
+        };
+        // "::$DATA" is the file's own contents; a named stream is ":Zone.Identifier:$DATA".
+        if let Some(stream) = name.strip_suffix(":$DATA").filter(|stream| stream.len() > 1) {
+            let with_stream = |path: &Path| {
+                let mut path = path.as_os_str().to_os_string();
+                path.push(stream);
+                PathBuf::from(path)
+            };
+            let copied = std::fs::File::open(with_stream(source_path)).and_then(|mut from| {
+                std::io::copy(&mut from, &mut std::fs::File::create(with_stream(dest_path))?)
+            });
+            if let Err(error) = copied {
+                tracing::debug!("Stream {} of {} not copied: {}", stream, source_path.display(), error);
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        offset += next;
+    }
+}
+
+/// Gives a newly created folder its source's hidden, system and read-only attributes.
+fn set_folder_attributes(path: &Path, attributes: u32) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+    use std::os::windows::ffi::OsStrExt;
+
+    let kept = attributes & (0x1 | 0x2 | 0x4);
+    if kept == 0 {
+        return;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(kept));
+    }
 }
 
 /// Give failed files up to `retry_count` more rounds, half a second apart, so a
@@ -376,12 +533,14 @@ fn retry_failed(
     cancel: &Arc<AtomicBool>,
 ) {
     for attempt in 1..=job.options.retry_count {
-        if !results.iter().any(|r| matches!(r.status, CopyStatus::Failed(_))) {
+        // A folder that could not be read is reported once, not retried as a file.
+        let retryable = |r: &CopyResult| matches!(r.status, CopyStatus::Failed(_)) && !r.entry.is_directory;
+        if !results.iter().any(retryable) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
         for result in results.iter_mut() {
-            if !matches!(result.status, CopyStatus::Failed(_)) {
+            if !retryable(result) {
                 continue;
             }
             if !stats.wait_while_paused(cancel) {
@@ -654,7 +813,7 @@ fn copy_single_file(
     let source_hash: Option<u64>;
 
     // Perform the copy with our own buffered reader/writer for speed tracking
-    match copy_with_buffer(&entry.source_path, dest_path, buf_size, options.verify, source_times(entry), stats, cancel) {
+    match copy_with_buffer(entry, dest_path, buf_size, options.verify, stats, cancel) {
         Ok(hash) => {
             source_hash = hash;
             let elapsed = start.elapsed();
@@ -715,11 +874,10 @@ fn copy_single_file(
 
 /// Low-level buffered copy with optional xxHash3 computation.
 fn copy_with_buffer(
-    src: &Path,
+    entry: &FileEntry,
     dst: &Path,
     buf_size: usize,
     compute_hash: bool,
-    times: Option<std::fs::FileTimes>,
     stats: &Arc<JobStats>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Option<u64>> {
@@ -727,8 +885,8 @@ fn copy_with_buffer(
     use std::io::{Read, Write};
     use xxhash_rust::xxh3::Xxh3;
 
-    let mut reader = File::open(src)?;
-    let mut writer = File::create(dst)?;
+    let mut reader = File::open(&entry.source_path)?;
+    let mut writer = create_destination(dst)?;
     let mut buffer = vec![0u8; buf_size];
 
     let mut hasher = if compute_hash {
@@ -760,10 +918,8 @@ fn copy_with_buffer(
         }
 
         writer.flush()?;
-        // Best effort: the data is already copied.
-        if let Some(times) = times {
-            let _ = writer.set_times(times);
-        }
+        copy_streams(&reader, &entry.source_path, dst);
+        finish_copy(&writer, entry);
         Ok(())
     })();
 

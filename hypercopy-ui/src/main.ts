@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 
 type ClipboardFiles = { sources: string[]; is_move: boolean };
@@ -44,6 +44,15 @@ function setTitle(title: string) {
   getCurrentWindow().setTitle(title).catch(() => {});
 }
 
+/** Progress on the taskbar button, as Explorer shows it: green, yellow when paused, red on errors. */
+let currentTaskbar = "";
+function setTaskbar(status: ProgressBarStatus, progress = 0) {
+  const key = `${status}:${Math.round(progress)}`;
+  if (key === currentTaskbar) return;
+  currentTaskbar = key;
+  getCurrentWindow().setProgressBar({ status, progress: Math.round(progress) }).catch(() => {});
+}
+
 /**
  * Ends the app. In Tauri the page's own window.close() only tears down the web view and leaves
  * an empty window behind. Destroy skips the close request, which the backend refuses while a
@@ -78,6 +87,7 @@ function leave() {
   phase = "idle";
   if (openedFromHome) {
     setTitle("HyperCopy");
+    setTaskbar(ProgressBarStatus.None);
     show("home");
   } else {
     closeWindow();
@@ -188,7 +198,7 @@ function updateChart(speedBps: number) {
   }
 
   const maxSpeed = Math.max(...speedHistory, 1024 * 1024); // scale to at least 1MB/s
-  const width = 430; // match CSS container width roughly
+  const width = document.querySelector(".chart-grid")?.clientWidth || 446;
   const height = 100;
 
   const points = speedHistory.map((val, idx) => {
@@ -224,6 +234,7 @@ function showProgress(sources: string[], destination: string, isMove: boolean) {
   btnPause.disabled = true;
   document.body.classList.remove("is-complete");
   setTitle("0% complete");
+  setTaskbar(ProgressBarStatus.Indeterminate);
   show("progress");
 }
 
@@ -234,6 +245,7 @@ listen<Progress>("copy-progress", (event) => {
 
   setPercent(p.percent);
   setTitle(p.percent.toFixed(0) + "% complete");
+  setTaskbar(p.paused ? ProgressBarStatus.Paused : ProgressBarStatus.Normal, p.percent);
 
   // Speed & Graph
   speedDisplay.innerText = "Speed: " + formatSize(p.speed_bps) + "/s";
@@ -242,9 +254,11 @@ listen<Progress>("copy-progress", (event) => {
   // Current file
   currentFileDisplay.innerText = p.current_file || "Scanning...";
 
-  // Time remaining
+  // Time remaining, from the average speed over the last few seconds: the latest sample
+  // swings with every small file.
   const remainingBytes = p.total_bytes - p.bytes_done;
-  const timeSecs = p.speed_bps > 0 ? remainingBytes / p.speed_bps : Infinity;
+  const averageSpeed = speedHistory.reduce((sum, speed) => sum + speed, 0) / speedHistory.length;
+  const timeSecs = averageSpeed > 0 ? remainingBytes / averageSpeed : Infinity;
   timeRemainingDisplay.innerText = formatTime(timeSecs);
 
   // Items remaining
@@ -273,6 +287,7 @@ listen<TransferSummary>("copy-done", (event) => {
     : "Transfer complete";
   setPercent(100);
   setTitle("Transfer complete");
+  setTaskbar(ProgressBarStatus.Normal, 100);
   document.body.classList.add("is-complete");
   setTimeout(() => closeWindow(), skipped > 0 ? 1600 : 800);
 });
@@ -306,6 +321,7 @@ function showResult(title: string, text: string, failures: Failure[] = []) {
   resultList.hidden = failures.length === 0;
   btnResultBack.hidden = !openedFromHome;
   setTitle(title);
+  setTaskbar(failures.length > 0 ? ProgressBarStatus.Error : ProgressBarStatus.None, 100);
   show("result");
 }
 
@@ -333,6 +349,7 @@ function askConflict(preview: PastePreview, destination: string): Promise<Overwr
     ? `New copies get a number, like “${numberedName(baseName(preview.examples[0])).replace(/ /g, " ")}”`
     : "New copies get a number";
   setTitle("Replace or skip files");
+  setTaskbar(ProgressBarStatus.Paused, 100);
   show("conflict");
   return new Promise((resolve) => {
     answerConflict = resolve;

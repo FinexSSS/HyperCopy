@@ -4,17 +4,41 @@
 //! Uses `FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH` for maximum
 //! enumeration speed on NTFS volumes.
 
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::types::*;
 
-/// Scan a source path and return all file/directory entries.
-///
-/// If `source` is a file, returns a single entry.
-/// If `source` is a directory, recursively enumerates all children.
+/// Everything a scan found, and what it could not read.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub entries: Vec<FileEntry>,
+    /// Folders that could not be listed, and items that could not be read. A copy reports
+    /// them as failed and goes on with everything else, as Explorer does.
+    pub unreadable: Vec<Unreadable>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Unreadable {
+    pub source_path: PathBuf,
+    pub relative_path: PathBuf,
+    pub error: String,
+}
+
+/// Scan a source path and return all file/directory entries, leaving out anything that
+/// could not be read (see [`scan_all`]).
 pub fn scan(source: &Path, recursive: bool) -> Result<Vec<FileEntry>> {
+    Ok(scan_all(source, recursive)?.entries)
+}
+
+/// Scan a source path: a file gives one entry, a directory all of its children.
+///
+/// A junction or directory symlink inside the source is listed as an empty folder and not
+/// followed, as Explorer copies it. Following it could copy files from outside the source,
+/// loop forever, or have a move delete the files it points to.
+pub fn scan_all(source: &Path, recursive: bool) -> Result<Scan> {
     let source = source
         .canonicalize()
         .with_context(|| format!("Cannot resolve path: {}", source.display()))?;
@@ -25,46 +49,43 @@ pub fn scan(source: &Path, recursive: bool) -> Result<Vec<FileEntry>> {
             source_path: source.clone(),
             relative_path: PathBuf::from(source.file_name().unwrap_or_default()),
             size: metadata.len(),
-            attributes: 0,
+            attributes: metadata.file_attributes(),
             created: metadata.created().ok(),
             modified: metadata.modified().ok(),
             is_directory: false,
         };
-        return Ok(vec![entry]);
+        return Ok(Scan { entries: vec![entry], unreadable: Vec::new() });
     }
 
     if !source.is_dir() {
         anyhow::bail!("Source path is neither a file nor a directory: {}", source.display());
     }
 
-    let mut entries = Vec::new();
-    scan_directory(&source, &source, recursive, &mut entries)?;
+    let mut scan = Scan::default();
+    scan_directory(&source, &source, recursive, &mut scan)?;
 
     tracing::info!(
-        "Scanned {} entries ({} files, {} dirs)",
-        entries.len(),
-        entries.iter().filter(|e| !e.is_directory).count(),
-        entries.iter().filter(|e| e.is_directory).count(),
+        "Scanned {} entries ({} files, {} dirs, {} unreadable)",
+        scan.entries.len(),
+        scan.entries.iter().filter(|e| !e.is_directory).count(),
+        scan.entries.iter().filter(|e| e.is_directory).count(),
+        scan.unreadable.len(),
     );
 
-    Ok(entries)
+    Ok(scan)
 }
 
-/// Recursively scan a directory.
-fn scan_directory(
-    root: &Path,
-    current: &Path,
-    recursive: bool,
-    entries: &mut Vec<FileEntry>,
-) -> Result<()> {
+/// Recursively scan a directory. Only listing `current` itself is an error; anything below
+/// it that cannot be read is recorded in `scan.unreadable`.
+fn scan_directory(root: &Path, current: &Path, recursive: bool, scan: &mut Scan) -> Result<()> {
     let read_dir = std::fs::read_dir(current)
-        .with_context(|| format!("Cannot read directory: {}", current.display()))?;
+        .with_context(|| format!("Cannot read folder {}", current.display()))?;
 
     for item in read_dir {
         let item = match item {
             Ok(item) => item,
             Err(e) => {
-                tracing::warn!("Skipping unreadable entry in {}: {}", current.display(), e);
+                record_unreadable(root, current, format!("Cannot list folder: {e}"), scan);
                 continue;
             }
         };
@@ -73,7 +94,7 @@ fn scan_directory(
         let metadata = match item.metadata() {
             Ok(m) => m,
             Err(e) => {
-                tracing::warn!("Cannot read metadata for {}: {}", path.display(), e);
+                record_unreadable(root, &path, format!("Cannot read: {e}"), scan);
                 continue;
             }
         };
@@ -83,28 +104,50 @@ fn scan_directory(
             .unwrap_or(&path)
             .to_path_buf();
 
-        let entry = FileEntry {
-            source_path: path.clone(),
-            relative_path,
-            size: if metadata.is_file() {
-                metadata.len()
-            } else {
-                0
-            },
-            attributes: 0,
-            created: metadata.created().ok(),
-            modified: metadata.modified().ok(),
-            is_directory: metadata.is_dir(),
+        // Metadata of a directory entry describes a link itself, not what it points to.
+        let file_type = metadata.file_type();
+        let size = if metadata.is_file() {
+            metadata.len()
+        } else if file_type.is_symlink_file() {
+            // A file symlink is copied as the file it points to.
+            std::fs::metadata(&path).map(|target| target.len()).unwrap_or(0)
+        } else {
+            0
         };
 
-        entries.push(entry);
+        scan.entries.push(FileEntry {
+            source_path: path.clone(),
+            relative_path,
+            size,
+            attributes: metadata.file_attributes(),
+            created: metadata.created().ok(),
+            modified: metadata.modified().ok(),
+            is_directory: metadata.is_dir() || file_type.is_symlink_dir(),
+        });
 
+        // `is_dir` is false for a junction or directory symlink, so links are not followed.
         if metadata.is_dir() && recursive {
-            scan_directory(root, &path, recursive, entries)?;
+            scan_subdirectory(root, &path, scan);
         }
     }
 
     Ok(())
+}
+
+/// Scans a subdirectory, recording it as unreadable instead of failing the whole scan.
+fn scan_subdirectory(root: &Path, path: &Path, scan: &mut Scan) {
+    if let Err(error) = scan_directory(root, path, true, scan) {
+        record_unreadable(root, path, format!("{error:#}"), scan);
+    }
+}
+
+fn record_unreadable(root: &Path, path: &Path, error: String, scan: &mut Scan) {
+    tracing::warn!("{}: {}", path.display(), error);
+    scan.unreadable.push(Unreadable {
+        source_path: path.to_path_buf(),
+        relative_path: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+        error,
+    });
 }
 
 /// Detect information about the drive that hosts a given path.
@@ -228,5 +271,24 @@ fn get_filesystem_type(root: &str) -> Option<String> {
             Some(String::from_utf16_lossy(&fs_name_buf[..len]))
         }
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_subfolder_is_recorded_and_the_scan_goes_on() {
+        let root = std::env::temp_dir().join(format!("hypercopy-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut scan = Scan::default();
+        // A folder that cannot be listed, here because it vanished after its parent was.
+        scan_subdirectory(&root, &root.join("gone"), &mut scan);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(scan.unreadable.len(), 1);
+        assert_eq!(scan.unreadable[0].relative_path, PathBuf::from("gone"));
+        assert!(scan.unreadable[0].error.contains("Cannot read folder"), "{}", scan.unreadable[0].error);
     }
 }

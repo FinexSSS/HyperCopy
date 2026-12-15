@@ -404,12 +404,12 @@ pub fn copy_unbuffered(
         let _ = CloseHandle(dst_handle);
     }
 
-    // ── Keep the source's modified and created times (best effort) ──
-    if let Some(times) = super::source_times(entry) {
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .open(dest_path)
-            .and_then(|file| file.set_times(times));
+    // ── Keep the source's streams, times and attributes (best effort) ──
+    if let Ok(dest) = std::fs::OpenOptions::new().write(true).open(dest_path) {
+        if let Ok(source) = std::fs::File::open(src_path) {
+            super::copy_streams(&source, src_path, dest_path);
+        }
+        super::finish_copy(&dest, entry);
     }
 
     // ── Verify (re-read both files) ──

@@ -17,7 +17,9 @@
         "title": "HyperCopy",
         "width": 480,
         "height": 330,
-        "maximizable": false
+        "maximizable": false,
+        "resizable": false,
+        "center": true
       }
     ],
     "security": {
