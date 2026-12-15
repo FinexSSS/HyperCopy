@@ -74,6 +74,8 @@ pub enum OverwriteArg {
     IfNewer,
     /// Overwrite only if the content differs (size, then hash)
     IfDifferent,
+    /// Keep existing files and copy under a new name, "name (2).ext"
+    KeepBoth,
 }
 
 impl CliArgs {
@@ -104,6 +106,7 @@ impl CliArgs {
             OverwriteArg::Never => OverwriteMode::Never,
             OverwriteArg::IfNewer => OverwriteMode::IfNewer,
             OverwriteArg::IfDifferent => OverwriteMode::IfDifferent,
+            OverwriteArg::KeepBoth => OverwriteMode::KeepBoth,
         };
 
         CopyJob {

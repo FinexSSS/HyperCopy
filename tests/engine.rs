@@ -178,6 +178,9 @@ fn move_removes_sources_after_copy() {
         write_file(&root.join("a/one.bin"), 300_000, 4);
         write_file(&root.join("a/b/two.txt"), 1200, 5);
     }
+    // An existing destination is merged into, so this takes the copy-and-delete path
+    // rather than a rename.
+    fs::create_dir_all(&dst).unwrap();
 
     let options = CopyOptions { move_files: true, ..Default::default() };
     let results = run(&job(&src, &dst, options)).unwrap();
@@ -185,6 +188,60 @@ fn move_removes_sources_after_copy() {
     assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)));
     assert!(!src.exists(), "source folder should be gone after a move");
     assert_same_tree(&reference, &dst);
+}
+
+#[test]
+fn move_within_a_volume_is_a_rename() {
+    let scratch = Scratch::new("rename");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("new/dst"));
+    write_file(&src.join("a/one.bin"), 300_000, 4);
+    write_file(&src.join("two.txt"), 1200, 5);
+    // A hard link still shares the moved file after a rename, but not after copy and delete.
+    let link = scratch.0.join("link.bin");
+    fs::hard_link(src.join("a/one.bin"), &link).unwrap();
+
+    let options = CopyOptions { move_files: true, ..Default::default() };
+    let results = run(&job(&src, &dst, options)).unwrap();
+
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)));
+    assert!(!src.exists());
+    assert_eq!(fs::metadata(dst.join("two.txt")).unwrap().len(), 1200);
+    fs::write(dst.join("a/one.bin"), b"renamed").unwrap();
+    assert_eq!(fs::read(&link).unwrap(), b"renamed");
+}
+
+#[test]
+fn keep_both_copies_under_free_names() {
+    let scratch = Scratch::new("keepboth");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("a.txt"), 100, 1);
+    write_file(&src.join("a (2).txt"), 200, 2);
+    write_file(&src.join("sub/b.txt"), 300, 3);
+    write_file(&dst.join("a.txt"), 10, 9);
+    write_file(&dst.join("sub/b.txt"), 20, 9);
+
+    let options = CopyOptions { overwrite: OverwriteMode::KeepBoth, ..Default::default() };
+    run(&job(&src, &dst, options)).unwrap();
+
+    let len = |path: &str| fs::metadata(dst.join(path)).unwrap().len();
+    assert_eq!(len("a.txt"), 10, "the existing file is kept");
+    assert_eq!(len("a (2).txt"), 200, "a source file named a (2).txt keeps its name");
+    assert_eq!(len("a (3).txt"), 100, "so a.txt has to skip that name");
+    assert_eq!(len("sub/b.txt"), 20);
+    assert_eq!(len("sub/b (2).txt"), 300);
+}
+
+#[test]
+fn refuses_to_copy_a_folder_into_itself() {
+    let scratch = Scratch::new("intoitself");
+    let src = scratch.0.join("src");
+    write_file(&src.join("one.txt"), 100, 1);
+    for destination in [src.clone(), src.join("inside"), src.join("inside/deeper")] {
+        let result = run(&job(&src, &destination, CopyOptions::default()));
+        assert!(result.is_err(), "{}", destination.display());
+    }
+    assert!(!src.join("inside").exists());
 }
 
 #[test]

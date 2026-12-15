@@ -10,6 +10,8 @@ pub mod iocp;
 pub mod strategy;
 pub mod verify;
 
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -35,6 +37,14 @@ pub fn execute_job(
 ) -> Result<Vec<CopyResult>> {
     let start = Instant::now();
 
+    let source_is_dir = job.source.is_dir();
+    if source_is_dir {
+        check_not_inside_source(&job.source, &job.destination)?;
+        if job.destination.exists() && !job.destination.is_dir() {
+            anyhow::bail!("{} already exists and is not a folder", job.destination.display());
+        }
+    }
+
     // ── Step 1: Scan source ──
     tracing::info!("Scanning source: {:?}", job.source);
     let entries = scanner::scan(&job.source, job.options.recursive)?;
@@ -58,6 +68,14 @@ pub fn execute_job(
         stats.total_bytes.store(scanned_bytes, Ordering::Relaxed);
     }
 
+    // ── A move within one volume is a rename: instant, and needs no free space ──
+    // A non-recursive move must leave subfolders behind, so it cannot move the folder whole.
+    if job.options.move_files && !job.options.dry_run && (job.options.recursive || !source_is_dir) {
+        if let Some(results) = move_by_rename(job, source_is_dir, &entries, &stats) {
+            return Ok(results);
+        }
+    }
+
     // ── Step 2: Detect drive types ──
     let src_drive = scanner::detect_drive_info(&job.source);
     let dst_drive = scanner::detect_drive_info(&job.destination);
@@ -76,10 +94,25 @@ pub fn execute_job(
 
     // Resolve existing destination files before workers open them. IfNewer is
     // the default policy; Ask safely skips because this engine has no prompt UI.
+    // Keep both gives a taken destination a free name instead. Names are claimed in lower
+    // case, as Windows ignores case, starting with every name this job copies, so a new
+    // name cannot land on another file of the job ("a.txt" as "a (2).txt" while a source
+    // "a (2).txt" is copied too).
+    let keep_both = job.options.overwrite == OverwriteMode::KeepBoth;
+    let mut claimed: HashSet<String> = if keep_both {
+        files.iter().map(|entry| claim_key(&entry.relative_path)).collect()
+    } else {
+        HashSet::new()
+    };
     let mut skipped_results = Vec::new();
     let mut skipped_bytes = 0u64;
     let mut files_to_copy = Vec::with_capacity(files.len());
-    for entry in files {
+    for mut entry in files {
+        if keep_both {
+            if let Some(free) = keep_both_name(&entry, &job.destination, &mut claimed) {
+                entry.relative_path = free;
+            }
+        }
         let dest_path = job.destination.join(&entry.relative_path);
         if should_copy_entry(&entry, &dest_path, job.options.overwrite)? {
             files_to_copy.push(entry);
@@ -395,18 +428,14 @@ fn should_copy_entry(entry: &FileEntry, destination: &Path, mode: OverwriteMode)
         return Ok(false);
     }
 
-    if let (Ok(source), Ok(destination)) = (
-        std::fs::canonicalize(&entry.source_path),
-        std::fs::canonicalize(destination),
-    ) {
-        if source == destination {
-            return Ok(false);
-        }
+    if is_same_file(&entry.source_path, destination) {
+        return Ok(false);
     }
 
     match mode {
         OverwriteMode::Always => Ok(true),
-        OverwriteMode::Never | OverwriteMode::Ask => Ok(false),
+        // Keep both has already renamed every entry whose destination was taken.
+        OverwriteMode::Never | OverwriteMode::Ask | OverwriteMode::KeepBoth => Ok(false),
         OverwriteMode::IfNewer => {
             let source_modified = entry
                 .modified
@@ -424,6 +453,125 @@ fn should_copy_entry(entry: &FileEntry, destination: &Path, mode: OverwriteMode)
             Ok(verify::hash_file(&entry.source_path)? != verify::hash_file(destination)?)
         }
     }
+}
+
+/// Whether two paths name the same existing file.
+pub fn is_same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Refuses to copy a folder into itself or into one of its own subfolders, as Explorer
+/// does: the copy would end up nested inside the folder being copied.
+pub fn check_not_inside_source(source: &Path, destination: &Path) -> Result<()> {
+    let (Ok(source), Some(destination)) = (source.canonicalize(), resolve(destination)) else {
+        return Ok(());
+    };
+    if source.is_dir() && destination.starts_with(&source) {
+        let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy();
+        anyhow::bail!("Can't copy \"{name}\" into itself: the destination is inside that folder");
+    }
+    Ok(())
+}
+
+/// `path` made absolute, with its longest existing part canonicalized, so a destination
+/// that does not exist yet still compares with a canonical source.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            return Some(missing.iter().rev().fold(canonical, |path, part| path.join(part)));
+        }
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+}
+
+/// Moves the whole source with a single rename, as Explorer does within one volume, when
+/// nothing exists at the destination yet, so there is nothing to merge or overwrite.
+/// `None` means fall back to copy and delete: across volumes, for example.
+fn move_by_rename(
+    job: &CopyJob,
+    source_is_dir: bool,
+    entries: &[FileEntry],
+    stats: &JobStats,
+) -> Option<Vec<CopyResult>> {
+    let target = if source_is_dir {
+        job.destination.clone()
+    } else {
+        job.destination.join(&entries.first()?.relative_path)
+    };
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return None;
+    }
+    std::fs::create_dir_all(target.parent()?).ok()?;
+    std::fs::rename(&job.source, &target).ok()?;
+    tracing::info!("Moved {} with a rename", job.source.display());
+
+    let files: Vec<FileEntry> = entries.iter().filter(|e| !e.is_directory).cloned().collect();
+    stats.files_done.fetch_add(files.len() as u64, Ordering::Relaxed);
+    stats.bytes_done.fetch_add(files.iter().map(|e| e.size).sum(), Ordering::Relaxed);
+    Some(
+        files
+            .into_iter()
+            .map(|entry| CopyResult {
+                bytes_transferred: entry.size,
+                entry,
+                status: CopyStatus::Success,
+                duration_ms: 0,
+                source_hash: None,
+                dest_hash: None,
+            })
+            .collect(),
+    )
+}
+
+/// A free relative path for `entry` when its destination is taken, or `None` when it is
+/// free. The new name is "name - Copy.ext" when the destination is the source itself, as
+/// Explorer names a copy made in the same folder, and "name (2).ext" otherwise, counting up.
+fn keep_both_name(entry: &FileEntry, dest_root: &Path, claimed: &mut HashSet<String>) -> Option<PathBuf> {
+    let dest_path = dest_root.join(&entry.relative_path);
+    std::fs::symlink_metadata(&dest_path).ok()?;
+    let as_copy = is_same_file(&entry.source_path, &dest_path);
+    let name = entry.relative_path.file_name()?;
+    let parent = entry.relative_path.parent().unwrap_or(Path::new(""));
+    let first = if as_copy { 1 } else { 2 };
+    let free = (first..)
+        .map(|n| parent.join(numbered_name(name, n, as_copy, true)))
+        .find(|candidate| {
+            !claimed.contains(&claim_key(candidate))
+                && std::fs::symlink_metadata(dest_root.join(candidate)).is_err()
+        })?;
+    claimed.insert(claim_key(&free));
+    Some(free)
+}
+
+/// `name` with a number, as Explorer writes it: "name (2)", or with `as_copy` "name - Copy"
+/// for 1 and "name - Copy (2)" after that. A file keeps its extension last; a folder name
+/// is kept whole, dots included.
+pub fn numbered_name(name: &OsStr, n: u32, as_copy: bool, is_file: bool) -> OsString {
+    let path = Path::new(name);
+    let (stem, extension) = match (is_file, path.file_stem(), path.extension()) {
+        (true, Some(stem), Some(extension)) => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    let mut numbered = stem.to_os_string();
+    numbered.push(match (as_copy, n) {
+        (true, 1) => " - Copy".to_string(),
+        (true, n) => format!(" - Copy ({n})"),
+        (false, n) => format!(" ({n})"),
+    });
+    if let Some(extension) = extension {
+        numbered.push(".");
+        numbered.push(extension);
+    }
+    numbered
+}
+
+/// A path as a key for comparing names the way Windows does, ignoring case.
+fn claim_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 fn remove_moved_sources(
