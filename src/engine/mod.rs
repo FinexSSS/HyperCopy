@@ -7,6 +7,7 @@ pub mod buffers;
 pub mod copy_large;
 pub mod copy_small;
 pub mod iocp;
+pub mod native;
 pub mod strategy;
 pub mod verify;
 
@@ -299,6 +300,12 @@ pub fn execute_job(
             stats.update_current_file(Some(entry.relative_path.display().to_string()), Some(strategy));
 
             let result = match strategy {
+                IoStrategy::UnbufferedAsync if !job.options.verify => {
+                    match copy_native(entry, &dest_path, true, &stats, &cancel) {
+                        Ok(res) => res,
+                        Err(_) => break, // cancelled
+                    }
+                }
                 IoStrategy::UnbufferedAsync => {
                     match copy_large::copy_unbuffered(entry, &dest_path, &job.options, &stats, &cancel) {
                         Ok(res) => res,
@@ -803,6 +810,12 @@ fn copy_single_file(
         }
     }
 
+    // Without verification Windows copies the file itself, which is faster (see `native`).
+    // Verification needs the source's hash, so it reads and writes the file here instead.
+    if !options.verify {
+        return copy_native(entry, dest_path, false, stats, cancel);
+    }
+
     // Use a reasonably large buffer for buffered copies
     let buf_size = if options.buffer_size > 0 {
         options.buffer_size
@@ -870,6 +883,42 @@ fn copy_single_file(
             })
         }
     }
+}
+
+/// Copies one file with Windows' CopyFileExW (see `native`), reporting its bytes as they are
+/// copied. `unbuffered` bypasses the system cache, for large files. A cancelled copy is an
+/// error, as in the other copy paths; any other failure is a failed result.
+fn copy_native(
+    entry: &FileEntry,
+    dest_path: &Path,
+    unbuffered: bool,
+    stats: &Arc<JobStats>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<CopyResult> {
+    let start = Instant::now();
+    let mut progress = native::Progress { stats, cancel, size: entry.size, counted: 0 };
+    let status = match native::copy_file(&entry.source_path, dest_path, unbuffered, Some(&mut progress)) {
+        Ok(()) => {
+            // Bytes the progress callback did not report, such as those of an empty file.
+            stats.bytes_done.fetch_add(entry.size.saturating_sub(progress.counted), Ordering::Relaxed);
+            stats.files_done.fetch_add(1, Ordering::Relaxed);
+            CopyStatus::Success
+        }
+        Err(_) if cancel.load(Ordering::Relaxed) => anyhow::bail!("Copy cancelled"),
+        Err(error) => {
+            stats.files_failed.fetch_add(1, Ordering::Relaxed);
+            CopyStatus::Failed(error.to_string())
+        }
+    };
+    let succeeded = matches!(status, CopyStatus::Success);
+    Ok(CopyResult {
+        entry: entry.clone(),
+        status,
+        duration_ms: start.elapsed().as_millis() as u64,
+        bytes_transferred: if succeeded { entry.size } else { 0 },
+        source_hash: None,
+        dest_hash: None,
+    })
 }
 
 /// Low-level buffered copy with optional xxHash3 computation.
