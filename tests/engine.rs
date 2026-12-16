@@ -413,3 +413,42 @@ fn a_junction_becomes_an_empty_folder_and_is_never_followed() {
     assert!(!src.exists(), "the moved folder is gone");
     assert!(outside.join("inside.txt").exists(), "the junction's target is untouched");
 }
+
+#[test]
+fn progress_counts_every_byte_once_without_verify() {
+    let scratch = Scratch::new("progress");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    make_tree(&src);
+    let stats = Arc::new(JobStats::default());
+    let results = engine::execute_job(&job(&src, &dst, CopyOptions::default()), stats.clone(), Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(results.iter().all(|r| matches!(r.status, CopyStatus::Success)), "{results:#?}");
+    assert_eq!(stats.files_done.load(Ordering::Relaxed), 43);
+    assert_eq!(stats.bytes_done.load(Ordering::Relaxed), stats.total_bytes.load(Ordering::Relaxed));
+    assert_same_tree(&src, &dst);
+}
+
+#[test]
+fn cancel_leaves_no_partial_medium_file() {
+    let scratch = Scratch::new("cancel-medium");
+    let (src, dst) = (scratch.0.join("src"), scratch.0.join("dst"));
+    write_file(&src.join("medium.bin"), 90 * 1024 * 1024, 6);
+
+    let stats = Arc::new(JobStats::default());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let copy = {
+        let (stats, cancel, job) = (stats.clone(), cancel.clone(), job(&src, &dst, CopyOptions::default()));
+        std::thread::spawn(move || engine::execute_job(&job, stats, cancel))
+    };
+
+    // Pause part-way through (the copy then waits inside Windows' progress callback),
+    // then cancel.
+    while stats.bytes_done.load(Ordering::Relaxed) == 0 && !copy.is_finished() {
+        std::thread::yield_now();
+    }
+    stats.paused.store(true, Ordering::Relaxed);
+    cancel.store(true, Ordering::Relaxed);
+
+    assert!(copy.join().unwrap().is_err(), "a cancelled job should report an error");
+    assert!(!dst.join("medium.bin").exists(), "the partial file should be removed");
+    assert_eq!(stats.bytes_done.load(Ordering::Relaxed), 0, "its bytes are taken back out");
+}
