@@ -1,12 +1,18 @@
 # HyperCopy — Project State
 
-**Updated:** 2026-12-15
+**Updated:** 2026-12-17
 
 HyperCopy is a Windows file copier with a Rust transfer engine and a Tauri progress window. Explorer integration uses the normal clipboard, so the user can choose **Paste with HyperCopy** or keep using Explorer's regular **Paste**.
 
 ## Current work
 
-The 2026-10-18 fixes (clipboard handle, overwrite and move options, pause/resume, animated window) now build and are covered by tests. `cargo test -p hypercopy` runs 20 tests, all passing; `cargo test -p hypercopy-ui --lib` runs 1.
+`cargo test -p hypercopy` runs 26 tests, all passing; `cargo test -p hypercopy-ui --lib` runs 1.
+
+Fixed in 0.3.0 (2026-12-17):
+
+- **Many small files were slow** (reported: copying `2026` to D: was much slower than Explorer). Each small file cost about 590 µs single-threaded when HyperCopy read and wrote it itself, against 229 µs with Windows' `CopyFileExW`; 16 threads only brought HyperCopy to ~30 s for a 51,000-file folder. On current Windows, `CopyFileExW` copies in the kernel, so Microsoft Defender can tell a new file is a copy of one it already scanned and skip it. Without `--verify`, every file now goes through `CopyFileExW` (`src/engine/native.rs`): small files on up to 16 threads (92 µs per file at 8 threads), medium files with a progress callback for progress, pause and cancel, large files with `COPY_FILE_NO_BUFFERING` (the same 2.79 GB/s as the IOCP path and robocopy on NVMe). `--verify` keeps the in-house read/write and IOCP paths, which hash while copying. Both drives here are NVMe, so drive type was not the cause; HDD detection is still on the roadmap.
+- Found by probing edge cases and running the same cases through Explorer's engine (`Shell.Application` CopyHere/MoveHere): copies now keep read-only, hidden and system attributes and alternate data streams (Zone.Identifier, the "downloaded from the internet" mark); Replace works on read-only destinations; a junction or folder symlink becomes an empty folder and is never followed (a move removes the link, never its target); an unreadable subfolder is one failed item instead of aborting the job, and is not retried.
+- App: one clipboard watcher per session (named mutex `Local\HyperCopyClipboardWatcher`); the clipboard is emptied after a fully successful move, as Explorer does; progress on the taskbar button; fixed-size, centred window; the speed chart fills its box; time remaining uses the average speed of the last few seconds.
 
 Fixed in 0.2.0 (2026-12-15), from user reports and a review of the paste flow:
 
@@ -51,7 +57,7 @@ Dataset: `2026` — 160,998 files, 23.96 GB.
 
 ## Install and use
 
-- **Installer:** run `HyperCopy_0.2.0_x64-setup.exe` (from the GitHub release, or `target/release/bundle/nsis/` after `npm run tauri build`). The *Build installer* workflow builds it and the portable zip on Windows with Rust 1.99 (windows-gnu); newer Cargo breaks tauri-build 2.6.3's WebView2Loader.dll copy. Its NSIS hook starts the per-user clipboard watcher. The older `installers/hypercopy-ui_*` builds predate the 2026-10-25 fixes.
+- **Installer:** run `HyperCopy_0.3.0_x64-setup.exe` (from the GitHub release, or `target/release/bundle/nsis/` after `npm run tauri build`). The *Build installer* workflow builds it and the portable zip on Windows with Rust 1.99 (windows-gnu); newer Cargo breaks tauri-build 2.6.3's WebView2Loader.dll copy. Its NSIS hook starts the per-user clipboard watcher. The older `installers/hypercopy-ui_*` builds predate the 2026-10-25 fixes.
 - **Portable:** keep `HyperCopy.exe` and `WebView2Loader.dll` with `register.bat`, run `register.bat`, and run `unregister.bat` to remove integration. The release's portable zip has this layout.
 - In Explorer, use normal **Copy** or **Cut**. At the destination, right-click the folder or its background and choose **Paste with HyperCopy**. The regular Explorer **Paste** command remains available separately.
 - On Windows 11, the legacy context menu entry may be under **Show more options**.
@@ -63,7 +69,7 @@ The clipboard flow supports filesystem paths in `CF_HDROP`. Virtual clipboard it
 ## Next improvements
 
 - Offer Compare (`OverwriteMode::IfDifferent`, copy only when size or xxh3 hash differ) in the conflict prompt; it re-reads both copies of every same-size file, so it needs progress reporting first.
-- The paste flow scans every source twice (once for totals, once in the engine); passing the first scan to the engine would save time on large trees.
-- Benchmark HDD, SATA SSD, NVMe, and network destinations before changing I/O thresholds.
+- The paste flow scans every source twice (once for totals, once in the engine). Measured on the 161,000-file `2026` folder: a scan plus a check of every file takes about 2.5 s, so this is low priority.
+- Detect HDD vs SSD (`IOCTL_STORAGE_QUERY_PROPERTY`, seek penalty) and copy small files on one thread in folder order on a hard disk, where 16 parallel writers would seek constantly. Benchmark HDD, SATA SSD, NVMe and network destinations first.
 - Add user settings for verification, concurrency, and transfer presets.
 - Consider plugin hooks for pre-copy filters and post-copy actions after the job and settings APIs stabilize. A general plugin loader would be premature now.
