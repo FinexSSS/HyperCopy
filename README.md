@@ -11,24 +11,37 @@ and where it goes; anything already copied in Explorer is filled in.
 
 ## Why it is fast
 
-HyperCopy picks an I/O strategy for each file instead of treating every file the same way:
+HyperCopy copies each file with Windows' own `CopyFileExW` and runs many small files at once:
 
 | File size | How it is copied |
 | --- | --- |
-| Under 64 KB | Parallel batch: up to 16 worker threads, each file read and written in one go with a reused buffer |
-| 64 KB – 100 MB | Buffered streaming in 1 MB chunks |
-| 100 MB and up (fixed drives) | Unbuffered overlapped I/O: `FILE_FLAG_NO_BUFFERING` with an I/O completion port (IOCP), up to 16 concurrent 4 MB sector-aligned reads and writes, and a pre-allocated destination file |
+| Under 64 KB | Up to 16 files at a time |
+| 64 KB – 100 MB | One at a time, with live progress, pause and cancel |
+| 100 MB and up (fixed drives) | One at a time, bypassing the system cache (`COPY_FILE_NO_BUFFERING`) |
 
-If the unbuffered path fails for a file, it falls back to the buffered path. Network destinations
-always use buffered I/O.
+On current Windows, `CopyFileExW` copies inside the kernel, so Microsoft Defender can tell that a
+new file is a copy of one it already scanned and skip scanning it again. Reading and writing each
+file in the program instead costs about 2.5 times as much per small file, which is what made
+HyperCopy 0.2.0 slow on folders with many small files. `CopyFileExW` also keeps attributes,
+alternate data streams and both file times.
 
-**Benchmark** (measured June 2026 on the author's PC: 160,998 files, 23.96 GB of coursework):
+With `--verify`, HyperCopy reads and writes the files itself so it can hash them on the way: small
+files in parallel batches, medium files in 1 MB chunks, and large files with unbuffered overlapped
+I/O through an I/O completion port (IOCP). It then re-reads each copy and compares xxHash3
+checksums.
+
+**Benchmark** (December 2026: this project's `2026` folder of coursework, 160,998 files and
+23.96 GB, from one NVMe SSD to another):
 
 | Tool | Time |
 | --- | --- |
-| Windows Explorer (Shell COM API) | 362 s |
-| HyperCopy | **106 s** (about 3.4× faster) |
-| HyperCopy, overwrite mode | 300 s |
+| Explorer's copy engine (Shell `CopyHere`) | 675 s |
+| robocopy (Windows' `CopyFile`, one file at a time) | 79.0 s |
+| HyperCopy 0.2.0, Paste with HyperCopy | 102.5 s |
+| HyperCopy 0.3.0, Paste with HyperCopy | **30.8 s** |
+
+86% of those bytes are 14 files of 1–2 GB, which every tool copies at the drive's speed
+(about 2.8 GB/s here). The difference is in the other 160,984 files.
 
 ## Safe by default
 
@@ -41,7 +54,14 @@ always use buffered I/O.
   pasting a folder into itself is refused.
 - **Instant moves within a drive.** Moving to a new place on the same drive is a rename, as in
   Explorer, so it takes no time and needs no free space.
-- **Keeps file dates.** Copies keep the source's modified and created times, as Explorer does.
+- **Keeps what Explorer keeps.** Copies keep the source's modified and created times, its
+  read-only, hidden and system attributes, and its alternate data streams, including the
+  "downloaded from the internet" mark that makes Windows warn before opening a download.
+- **Never follows folder links.** A junction or folder symlink inside a copied folder becomes an
+  empty folder, as in Explorer, so a copy cannot pull in files from elsewhere and a move cannot
+  delete them.
+- **Keeps going past unreadable folders.** A subfolder that cannot be read is reported as one
+  failed item; everything else is still copied.
 - **No half-copied files.** If a copy is cancelled or fails, the partial destination file is deleted,
   so it can't later pass for a finished copy.
 - **Retries.** Failed files get up to 3 more rounds, half a second apart, which handles files that
@@ -68,9 +88,9 @@ email attachments) are not supported, since they are not real file paths.
 
 Download from [Releases](../../releases):
 
-- **`HyperCopy_0.2.0_x64-setup.exe`**: installs for the current user and sets up the Explorer
+- **`HyperCopy_0.3.0_x64-setup.exe`**: installs for the current user and sets up the Explorer
   integration.
-- **`HyperCopy_0.2.0_x64_portable.zip`**: unzip anywhere and run `register.bat` to add the
+- **`HyperCopy_0.3.0_x64_portable.zip`**: unzip anywhere and run `register.bat` to add the
   Explorer integration; `unregister.bat` removes it.
 
 Requires Windows 10 or 11 with the WebView2 runtime (built into Windows 11; the installer downloads
@@ -113,8 +133,9 @@ I/O strategy, and an ETA. Press `q` or `Esc` to cancel safely.
 src/
   engine/
     mod.rs          job pipeline: scan, skip rules, strategy split, retries, moves
+    native.rs       copies through CopyFileExW (everything without --verify)
     copy_small.rs   parallel batch copy for small files
-    copy_large.rs   unbuffered IOCP copy for large files
+    copy_large.rs   unbuffered IOCP copy for large files (with --verify)
     iocp.rs         completion port wrapper
     buffers.rs      sector-aligned buffer pool
     strategy.rs     per-file strategy selection
